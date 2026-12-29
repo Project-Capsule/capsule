@@ -1,0 +1,41 @@
+This directory contains originally authored code, plus code adapted from
+github.com/bobuhiro11/gokvm (KVM ioctl/register layer in vmm/kvm/). The
+adapted portions remain under the MIT License below; each adapted file
+carries a header pointing back here.
+
+The remainder of the engine is original Go code. Protocol/ABI layouts follow
+public specifications and were informed by these reference implementations:
+
+  - Linux kernel UAPI headers (KVM ABI, x86 boot protocol, virtio, ACPI)
+  - Apache-2.0 reference VMM implementations (boot/ACPI/virtio behavior)
+  - gVisor (Apache-2.0) KVM/virtio idioms
+  - google/novm (Apache-2.0) virtio reference behavior
+
+The 9p server is imported as a Go module from github.com/hugelgupf/p9
+(Apache-2.0); see go.mod.
+
+The rest of Capsule is licensed as described in the repository-root LICENSE.
+
+---
+
+MIT License
+
+Copyright (c) 2021 Nobuhiro MIKI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

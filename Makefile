@@ -3,7 +3,7 @@ BUILD_DIR := build
 DISK_IMAGE := $(BUILD_DIR)/disk.raw
 UPDATE_BUNDLE := $(BUILD_DIR)/update.tar
 
-.PHONY: all proto tools capsuled capsulectl image installer update-bundle qemu clean test
+.PHONY: all proto tools capsuled capsulectl vmlinux image installer update-bundle qemu clean test
 
 all: image
 
@@ -26,21 +26,27 @@ capsulectl:
 test:
 	go test ./...
 
+# Build the Capsule-owned microVM kernel (uncompressed x86_64 vmlinux) from
+# Linux 6.1 LTS in a local Docker container. Produces build/vmlinux; skips
+# when up to date. Override with VMLINUX=/path/to/vmlinux.
+vmlinux:
+	bash kernel/build.sh
+
 # Build the full Capsule image: rootfs Docker image -> squashfs -> bootable
 # disk + streaming update bundle. pack.sh writes both build/disk.raw and
 # build/update.tar in a single pass.
-image:
+image: vmlinux
 	bash image/build.sh
 
 # Build the installer image: single rootfs slot, no PERM partition, ~3 GiB
 # smaller than disk.raw. Writes build/installer.raw. Flash to USB with dd.
-installer:
+installer: vmlinux
 	INSTALLER_IMAGE=1 bash image/build.sh
 
 # Build only the streaming update bundle — skip disk.raw assembly. Use this
 # for iteration on a running capsule (push + reboot). Full-image build still
 # happens via `make image` for fresh installs.
-update-bundle:
+update-bundle: vmlinux
 	BUNDLE_ONLY=1 bash image/build.sh
 	@test -f $(UPDATE_BUNDLE) || (echo "missing $(UPDATE_BUNDLE)"; exit 1)
 	@ls -lh $(UPDATE_BUNDLE)

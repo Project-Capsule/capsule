@@ -1,6 +1,6 @@
 // Package supervise runs child processes under an exponential-backoff
-// restart policy. capsuled uses it for containerd and, later, for per-VM
-// firecracker processes.
+// restart policy. capsuled uses it for containerd and other helper daemons
+// (microVMs run in-process and are not supervised here).
 package supervise
 
 import (

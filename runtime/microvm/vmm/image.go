@@ -1,6 +1,6 @@
-//go:build linux
+//go:build linux && amd64
 
-package firecracker
+package vmm
 
 import (
 	"context"
@@ -24,7 +24,7 @@ import (
 )
 
 // Paths baked into Capsule's rootfs.
-//   - SharedKernel: Firecracker-compatible vmlinux, loaded into every VM.
+//   - SharedKernel: uncompressed x86_64 vmlinux loaded into every VM.
 //   - SharedRootfs: the shared ext4 used as /dev/vda for every capsule VM.
 //     Contains capsule-guest as /sbin/init. Attached read-only so a single
 //     image can back every running VM without copy-on-write overhead.
@@ -33,37 +33,67 @@ const (
 	SharedRootfs = "/usr/share/capsule/vm-shared.ext4"
 )
 
+// PayloadShareTag is the 9p mount tag under which a flattened OCI image
+// directory is shared with the guest in legacy (shared-rootfs + runc) mode.
+// Must match cmd/capsule-guest.
+const PayloadShareTag = "capsule-payload"
+
+// RootfsShareTag is the share tag used when the flattened OCI image directory
+// is exported as the VM's root filesystem (image-rootfs mode). Must match
+// cmd/capsule-guest.
+const RootfsShareTag = "capsule-rootfs"
+
+// GuestInitBinary is the static capsule-guest binary baked into the capsule
+// rootfs; the adapter packs it into a per-VM initramfs for image-rootfs mode.
+const GuestInitBinary = "/usr/share/capsule/capsule-guest"
+
 // OCIPayload is the metadata capsule-guest needs to exec the image's
-// entrypoint after /dev/vdb is mounted. Sent over vsock as part of
-// StartPayloadRequest.
+// entrypoint after /oci is mounted (or as the rootfs entrypoint). Sent over
+// vsock as part of StartPayloadRequest.
 type OCIPayload struct {
 	Command []string
 	Env     []string
 	Cwd     string
+	User    string
 }
 
-// preparePayloadDisk pulls the OCI image (if needed), flattens its layers
-// into a directory, and packs the directory into an ext4 image at
-// /run/capsule/vms/<name>/payload.ext4. The shared VM rootfs (/dev/vda)
-// handles init; this disk carries only the user's application payload
-// and is mounted by capsule-guest at /oci inside the VM.
+// preparePayload pulls the OCI image (if needed), flattens its layers into a
+// directory under <payloadHome>/payload, and prepares the host side of the
+// payload mount:
 //
-// Future optimization (tracked in PLAN.md): switch VM images to
-// containerd's devmapper snapshotter so we share layer blocks between
-// VMs at the thin-pool level. Today we use overlayfs + a flatten pass
-// because LVM and containerd-devmapper clash over thin-pool device-ID
-// allocation and resolving that needs a dmsetup-managed pool, not an
-// LVM one.
-func (d *Driver) preparePayloadDisk(parentCtx context.Context, w *capsulev1.Workload, vmDir string) (string, *OCIPayload, error) {
+//   - The flattened directory is always returned for export over virtio-9p
+//     (tag PayloadShareTag). capsule-guest tries that share first and mounts
+//     it at /oci.
+//   - When the selected kernel does not have 9p support built in (the shared
+//     kernel currently ships without CONFIG_NET_9P), the flattened directory
+//     is also packed into payload.ext4 and returned as a block-device path so
+//     capsule-guest can fall back to /dev/vdb. A kernel config that cannot be
+//     inspected is treated conservatively the same way.
+//
+// payloadHome lives on /perm, NOT on the /run tmpfs that holds stateDir.
+// Flattening an image needs the unpacked payload dir and (for fallback) the
+// packed payload.ext4 present at the same time — roughly 2.2x the image size
+// — and /run is a tmpfs sized at half of RAM. A 1.8 GiB dev image peaks near
+// 4 GiB and dies with ENOSPC on a 3.8 GiB tmpfs; anything that did fit would
+// then pin its whole filesystem in RAM for the VM's lifetime. On /perm both
+// artifacts are file-backed and merely page cached, so VM image size is
+// bounded by disk rather than RAM.
+//
+// Future optimization (tracked in PLAN.md): switch VM images to containerd's
+// devmapper snapshotter so we share layer blocks between VMs at the
+// thin-pool level. Today we use overlayfs + a flatten pass because LVM and
+// containerd-devmapper clash over thin-pool device-ID allocation and
+// resolving that needs a dmsetup-managed pool, not an LVM one.
+func (d *Driver) preparePayload(parentCtx context.Context, w *capsulev1.Workload, payloadHome, kernelPath string, newRootfs bool) (diskPath, dirPath string, payload *OCIPayload, err error) {
 	spec := w.GetMicroVm()
 	ref := spec.GetImage()
 	if ref == "" {
-		return "", nil, fmt.Errorf("image is required for image-mode microVM")
+		return "", "", nil, fmt.Errorf("image is required for image-mode microVM")
 	}
 
 	client, err := d.containerd()
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	// One containerd namespace ("capsule") for both container and VM images:
 	// the content store and snapshotters are global, and containers use
@@ -77,40 +107,50 @@ func (d *Driver) preparePayloadDisk(parentCtx context.Context, w *capsulev1.Work
 		slog.Info("pulling vm image", "workload", w.GetName(), "image", ref)
 		img, err = client.Pull(ctx, ref, containerd.WithPullUnpack)
 		if err != nil {
-			return "", nil, fmt.Errorf("pull %q: %w", ref, err)
+			return "", "", nil, fmt.Errorf("pull %q: %w", ref, err)
 		}
 	}
 
-	payloadDir := filepath.Join(vmDir, "payload")
+	payloadDir := filepath.Join(payloadHome, "payload")
 	if err := os.RemoveAll(payloadDir); err != nil {
-		return "", nil, fmt.Errorf("clean %s: %w", payloadDir, err)
+		return "", "", nil, fmt.Errorf("clean %s: %w", payloadDir, err)
 	}
 	if err := os.MkdirAll(payloadDir, 0o755); err != nil {
-		return "", nil, fmt.Errorf("mkdir %s: %w", payloadDir, err)
+		return "", "", nil, fmt.Errorf("mkdir %s: %w", payloadDir, err)
 	}
 	if err := unpackImageRootfs(ctx, client, img, payloadDir); err != nil {
-		return "", nil, fmt.Errorf("unpack image: %w", err)
+		return "", "", nil, fmt.Errorf("unpack image: %w", err)
 	}
 
-	payload, err := buildOCIPayload(ctx, client, img, spec)
+	payload, err = buildOCIPayload(ctx, client, img, spec)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve image config: %w", err)
+		return "", "", nil, fmt.Errorf("resolve image config: %w", err)
 	}
 
-	ext4Path := filepath.Join(vmDir, "payload.ext4")
+	ext4Path := filepath.Join(payloadHome, "payload.ext4")
+	if newRootfs {
+		// Image-rootfs mode exports the directory directly as the root
+		// filesystem over 9p or virtio-fs; never build an ext4 fallback.
+		_ = os.Remove(ext4Path)
+		return "", payloadDir, payload, nil
+	}
+	if kernelSupports9p(kernelPath) {
+		// 9p is usable: the directory share is the payload mount and no
+		// ext4 packing is needed. Remove any stale fallback image.
+		_ = os.Remove(ext4Path)
+		return "", payloadDir, payload, nil
+	}
 	if err := makeExt4FromDir(payloadDir, ext4Path); err != nil {
-		return "", nil, fmt.Errorf("build ext4: %w", err)
+		return "", "", nil, fmt.Errorf("build ext4: %w", err)
 	}
-	_ = os.RemoveAll(payloadDir)
-
-	return ext4Path, payload, nil
+	return ext4Path, payloadDir, payload, nil
 }
 
-// releasePayloadSnapshot is a no-op in the current flatten-to-ext4
-// architecture — the per-VM payload.ext4 lives in /run/capsule/vms/<name>/
-// and is removed with the rest of that state dir in Driver.Remove. Kept
-// as a named function so the driver.go call site has the right shape
-// when we switch to a snapshotter-backed payload later.
+// releasePayloadSnapshot is a no-op in the current flatten-to-directory /
+// ext4 architecture — the per-VM payload artifacts live in
+// /perm/capsule/vms/<name>/ and are removed alongside the state dir in
+// Driver.Remove. Kept as a named function so the driver.go call site has the
+// right shape when we switch to a snapshotter-backed payload later.
 func (d *Driver) releasePayloadSnapshot(context.Context, string) {}
 
 // containerd returns a lazily-dialled containerd client used for VM image pulls.
@@ -247,6 +287,7 @@ func buildOCIPayload(ctx context.Context, client *containerd.Client, img contain
 
 	var imageCfg struct {
 		Config struct {
+			User       string   `json:"User,omitempty"`
 			Cmd        []string `json:"Cmd,omitempty"`
 			Entrypoint []string `json:"Entrypoint,omitempty"`
 			Env        []string `json:"Env,omitempty"`
@@ -276,7 +317,7 @@ func buildOCIPayload(ctx context.Context, client *containerd.Client, img contain
 		env = append(env, k+"="+v)
 	}
 
-	return &OCIPayload{Command: argv, Env: env, Cwd: imageCfg.Config.WorkingDir}, nil
+	return &OCIPayload{Command: argv, Env: env, Cwd: imageCfg.Config.WorkingDir, User: imageCfg.Config.User}, nil
 }
 
 func readContent(ctx context.Context, client *containerd.Client, desc ocispec.Descriptor) ([]byte, error) {

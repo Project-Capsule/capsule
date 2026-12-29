@@ -180,7 +180,10 @@ type StartPayloadRequest struct {
 	Chroot bool `protobuf:"varint,5,opt,name=chroot,proto3" json:"chroot,omitempty"`
 	// Additional block devices (volumes) to mount inside the payload rootfs.
 	// Each entry is mounted at mount_path (relative to the payload rootfs).
-	Mounts        []*GuestVolumeMount `protobuf:"bytes,6,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	Mounts []*GuestVolumeMount `protobuf:"bytes,6,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	// OCI user spec ("uid", "uid:gid", or name[:group]) to run the payload as.
+	// Empty runs as root.
+	User          string `protobuf:"bytes,7,opt,name=user,proto3" json:"user,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -255,6 +258,13 @@ func (x *StartPayloadRequest) GetMounts() []*GuestVolumeMount {
 		return x.Mounts
 	}
 	return nil
+}
+
+func (x *StartPayloadRequest) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
 }
 
 type GuestVolumeMount struct {
@@ -1006,7 +1016,7 @@ const file_capsule_v1_guest_proto_rawDesc = "" +
 	"\vPingRequest\"Z\n" +
 	"\fPingResponse\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x12%\n" +
-	"\x0euptime_seconds\x18\x02 \x01(\x04R\ruptimeSeconds\"\xe2\x01\n" +
+	"\x0euptime_seconds\x18\x02 \x01(\x04R\ruptimeSeconds\"\xf6\x01\n" +
 	"\x13StartPayloadRequest\x120\n" +
 	"\x14payload_block_device\x18\x01 \x01(\tR\x12payloadBlockDevice\x12\x18\n" +
 	"\acommand\x18\x02 \x03(\tR\acommand\x12\x10\n" +
@@ -1014,7 +1024,8 @@ const file_capsule_v1_guest_proto_rawDesc = "" +
 	"\vworking_dir\x18\x04 \x01(\tR\n" +
 	"workingDir\x12\x16\n" +
 	"\x06chroot\x18\x05 \x01(\bR\x06chroot\x124\n" +
-	"\x06mounts\x18\x06 \x03(\v2\x1c.capsule.v1.GuestVolumeMountR\x06mounts\"~\n" +
+	"\x06mounts\x18\x06 \x03(\v2\x1c.capsule.v1.GuestVolumeMountR\x06mounts\x12\x12\n" +
+	"\x04user\x18\a \x01(\tR\x04user\"~\n" +
 	"\x10GuestVolumeMount\x12\x16\n" +
 	"\x06device\x18\x01 \x01(\tR\x06device\x12\x1d\n" +
 	"\n" +

@@ -1,7 +1,7 @@
 // Package runtime defines the runtime adapter port: the interface core
 // uses to make workloads actually run on this capsule. Concrete drivers
-// live in runtime/container (containerd) and, in later phases,
-// runtime/microvm/firecracker and runtime/microvm/smolvm.
+// live in runtime/container (containerd) and runtime/microvm/vmm (the
+// in-process KVM microVM engine).
 package runtime
 
 import (
@@ -197,9 +197,9 @@ type VMDriver interface {
 	Logs(ctx context.Context, name string, follow bool, tailLines int) (io.ReadCloser, error)
 
 	// SerialLogs streams the VM's serial console (kernel boot, capsule-guest
-	// bootstrap, Firecracker's own logs). Useful for debugging VMs that
-	// never became reachable. Data comes from the capsule-side file
-	// Firecracker tees to, so this is readable even if the guest agent
+	// bootstrap and console output). Useful for debugging VMs that never
+	// became reachable. Data comes from the capsule-side file the VMM's
+	// emulated UART tees to, so this is readable even if the guest agent
 	// never came up.
 	SerialLogs(ctx context.Context, name string, follow bool) (io.ReadCloser, error)
 

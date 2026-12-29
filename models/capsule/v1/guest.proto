@@ -64,6 +64,10 @@ message StartPayloadRequest {
   // Additional block devices (volumes) to mount inside the payload rootfs.
   // Each entry is mounted at mount_path (relative to the payload rootfs).
   repeated GuestVolumeMount mounts = 6;
+
+  // OCI user spec ("uid", "uid:gid", or name[:group]) to run the payload as.
+  // Empty runs as root.
+  string user = 7;
 }
 
 message GuestVolumeMount {

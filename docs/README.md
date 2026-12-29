@@ -23,7 +23,7 @@ This folder is the operator's manual.
 - **[encrypted-volumes.md](encrypted-volumes.md)** — Per-volume LUKS2 encryption with TPM-sealed master key, recovery codes, and the full failure-mode matrix. Status: proposal.
 - **[secrets.md](secrets.md)** — Two-class secrets model: at-rest startup credentials (sealed via the encrypted-volumes node master key) vs identity-based runtime auth (workload-scoped tokens, no shared blobs). Subsumes the `edge secret set` verb sketched in edge.md. Status: proposal. Builds on encrypted-volumes.
 - **[external-disks.md](external-disks.md)** — Pools as a first-class concept: attach / adopt / detach secondary and external (USB) disks, with optional whole-pool or per-volume encryption. Status: proposal.
-- **[pci-devices.md](pci-devices.md)** — Operator-registered device passthrough for containers (GPUs, FPGAs, USB-serial). v1 is containers-only; microVM passthrough via smolvm/libkrun is sketched as follow-up. Status: proposal.
+- **[pci-devices.md](pci-devices.md)** — Operator-registered device passthrough for containers (GPUs, FPGAs, USB-serial). v1 is containers-only; microVM passthrough is sketched as future VMM work. Status: proposal.
 - **[fabric.md](fabric.md)** — A WireGuard mesh between capsules: fabric IPs for containers and microVMs in `100.64.0.0/10`, declarative per-workload allow-list policy, default-deny. Operator-driven enrollment, no central control plane. Status: proposal.
 - **[edge.md](edge.md)** — Exposing fabric workloads to the public internet: an edge capsule with a public IP runs a managed Caddy, terminates TLS, routes into the fabric. Direct DNS or behind a cloud LB / CDN. ACME auto + DNS-01 + manual cert modes. Status: proposal. Builds on the fabric proposal. 
 - **[live-migration.md](live-migration.md)** — Live migration between capsules for containers and microVMs: host CRIU for containers, guest-CRIU baseline for microVM payloads, backend snapshot fast path, and LVM-thin snapshot/delta volume transfer. Status: proposal.
@@ -35,7 +35,7 @@ This folder is the operator's manual.
 - **Capsule** — the OS. A machine running Capsule is also called *a capsule* (same noun for OS + instance).
 - **`capsuled`** — the daemon that runs as PID 1 on every capsule. Owns early mounts, process supervision, networking bring-up, the gRPC API on `:50000`, and reconciliation of desired → actual workload state.
 - **`capsulectl`** — the operator CLI. Set `CAPSULE_HOST=host:port` in your environment to skip `--capsule` on every command.
-- **`capsule-guest`** — the tiny PID 1 that runs *inside* every microVM. Speaks gRPC over vsock so the host can `Exec` / `Logs` / `Stop` into the VM.
+- **`capsule-guest`** — the tiny initramfs init/PID 1 that runs *inside* every microVM. Mounts the OCI image directory over virtio-fs/9p as the rootfs, execs the payload as PID 1, and keeps a vsock gRPC agent alive for `Exec` / `Logs` / `Stop` (legacy mode proxies runc instead).
 - **Workload** — a `Container` or `MicroVM` declared by a YAML manifest. Same spec shape (`image`, `command`, `args`, `env`, `ports`, `mounts`); flip `kind` to switch.
 - **Volume** — a thin-provisioned LVM logical volume formatted ext4. Mountable into containers (bind) or microVMs (virtio-blk).
 - **Image cache** — containerd's local image store on `/perm`. Workloads pull on first use; `capsulectl image push` side-loads images that aren't in any reachable registry.

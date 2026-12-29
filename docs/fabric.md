@@ -397,7 +397,7 @@ The execution plan lives outside this doc; once accepted, it lands in `PLAN.md` 
 - Proto changes: new `models/capsule/v1/fabric.proto` with `FabricService` (`Init`, `Enroll`, `PeerList`, `PeerRemove`, `PeerSetEndpoint`, `RotateKey`, `Reset`, `PublishWorkload`, `GetWorkload`). Workload proto grows a `FabricSpec fabric = N` on both `ContainerSpec` and `MicroVMSpec`.
 - Schema: `fabric_self`, `fabric_peers`, `fabric_workloads` tables (above). `volumes` and `workloads` unaffected.
 - Logic: new `core/fabric/` package (key management, peer state, allocator, policy compiler, publish loop). The reconciler grows a fabric-reconcile tick alongside its workload tick.
-- Runtime: `runtime/container/driver.go` and `runtime/microvm/firecracker/network.go` learn to ask the fabric package for an address at attach and to install the per-veth route + anti-spoof rule. Existing `br0` setup is unchanged.
+- Runtime: `runtime/container/driver.go` and the microVM runtime driver (`runtime/microvm/vmm/`) learn to ask the fabric package for an address at attach and to install the per-veth route + anti-spoof rule. Existing `br0` setup is unchanged.
 - Image: `apk add wireguard-tools nftables`; ensure the kernel `wireguard` module is in `linux-lts` (it is; nothing to compile). `modules-load.d/capsule.conf` adds `wireguard` and `nf_tables`.
 - Boot: `boot/boot_linux.go` initializes `wg-fabric` if `fabric_self` is set, before workload reconciliation runs. Idempotent: re-applies all peers and AllowedIPs from SQLite on every boot.
 - CLI: `capsulectl fabric {init, enroll, peer-list, peer-remove, peer-set-endpoint, rotate-key, reset, status}`. The `status` verb is the operator's window into stale rules, missing peers, and last-handshake ages.

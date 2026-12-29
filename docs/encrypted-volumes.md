@@ -48,7 +48,7 @@ Per encrypted volume:
 /dev/mapper/capsule-vol-<name>     (dm-crypt) ← new; ext4 lives here
 ```
 
-`capsuled` opens the LUKS device when a workload needs the volume, mounts the resulting mapper node for containers, and hands the mapper path to Firecracker as the virtio-blk backing for microVMs. The guest sees plain ext4 — decryption is invisible to it.
+`capsuled` opens the LUKS device when a workload needs the volume, mounts the resulting mapper node for containers, and hands the mapper path to the VM engine as the virtio-blk backing for microVMs. The guest sees plain ext4 — decryption is invisible to it.
 
 ### Key hierarchy
 
@@ -132,7 +132,7 @@ capsuled.VolumeService.Attach("foo"):
     return /dev/capsule/vol-foo   (existing plain path)
 ```
 
-Container driver bind-mounts the returned path; Firecracker driver attaches it as virtio-blk. Neither cares which kind it got.
+Container driver bind-mounts the returned path; the microVM driver attaches it as virtio-blk. Neither cares which kind it got.
 
 ## With-TPM operation
 
@@ -242,7 +242,7 @@ The pattern is: **the SQLite write is the commit point.** Before it, the operato
 
 ## What this does NOT protect against
 
-- **A running, root-compromised Capsule.** The master is in capsuled's memory. Anyone with `/proc/<pid>/mem` on a compromised host extracts it. Mitigation in scope: jailer for Firecracker (PLAN §0); not in scope: locking down the host itself further.
+- **A running, root-compromised Capsule.** The master is in capsuled's memory. Anyone with `/proc/<pid>/mem` on a compromised host extracts it. Not in scope here: locking down the host itself further (the in-process VMM also shares capsuled's address space, which raises the stakes on host-side hardening).
 - **An attacker with valid operator credentials.** Same as today. mTLS + Ed25519 JWT (`auth/doc.go`) is the trust boundary, not the disk encryption.
 - **Cold-boot DRAM attacks.** Out of scope for homelab. Guest-side decryption (key never on host) would help, at the cost of adding `cryptsetup` and `dm_crypt` to the microVM rootfs and a key-delivery RPC over vsock. Future work if the threat model changes.
 - **A motherboard with a malicious TPM.** Out of scope; if you don't trust your hardware vendor, you cannot use a TPM at all.
@@ -261,7 +261,7 @@ The execution plan lives outside this doc; once accepted, it lands in `PLAN.md` 
 - Proto changes: `models/capsule/v1/volume.proto`, `models/capsule/v1/node.proto`
 - Schema: `store/sqlite/sqlite.go` (`volumes.encrypted`, `volumes.key_blob`, new `node_keys` table, new `luks_header_backup` column or sidecar table)
 - Logic: new `core/keymanager/` package; encryption branches in `core/volume/service.go`
-- Runtime: `Attach`/`Detach` indirection in `runtime/container/driver.go` and `runtime/microvm/firecracker/volumes.go`
+- Runtime: `Attach`/`Detach` indirection in `runtime/container/driver.go` and `runtime/microvm/vmm/volumes.go`
 - Image: `apk add cryptsetup tpm2-tools` in `image/Dockerfile`; auto-load `tpm_crb`/`tpm_tis`/`dm_crypt` from `image/etc/modules-load.d/capsule.conf` plus a `boot.LoadModules()` call early in `cmd/capsuled/main.go`
 - CLI: `node init-encryption`, `node unlock`, `node reset-encryption`, `volume create --encrypt`, `volume rotate-recovery` (v2)
 

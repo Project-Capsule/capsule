@@ -1,8 +1,9 @@
-//go:build !linux
+//go:build !(linux && amd64)
 
-// Stub on non-Linux platforms. capsuled only runs on Linux, but capsulectl and
-// unit tests should still compile on macOS for development.
-package firecracker
+// Stub on platforms where the in-process KVM x86_64 VMM engine is
+// unavailable. capsuled only runs on linux/amd64; capsulectl and unit tests
+// still compile on macOS and linux/arm64.
+package vmm
 
 import (
 	"context"
@@ -13,8 +14,8 @@ import (
 	"github.com/geekgonecrazy/capsule/runtime"
 )
 
-// ErrUnsupported is returned from every call on non-Linux platforms.
-var ErrUnsupported = errors.New("firecracker driver is Linux-only")
+// ErrUnsupported is returned from every call on unsupported platforms.
+var ErrUnsupported = errors.New("microvm vmm driver is only supported on linux/amd64")
 
 type Driver struct{}
 

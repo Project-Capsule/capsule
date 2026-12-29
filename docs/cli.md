@@ -111,7 +111,7 @@ Full spec + status JSON.
 
 Stream a workload's stdout/stderr. `-f` follows; `-n N` starts with last N lines.
 
-`--serial` (microVMs only) switches to the Firecracker serial console — kernel boot, `capsule-guest`, early failures. Use this when the guest agent is unreachable.
+`--serial` (microVMs only) switches to the VM serial console — kernel boot, `capsule-guest`, early failures. Use this when the guest agent is unreachable.
 
 ### `workload exec [-t] <name> -- <cmd> [args...]`
 

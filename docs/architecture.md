@@ -7,13 +7,13 @@
 │                     │   gRPC :50000   │  capsuled (PID 1)                   │
 │   capsulectl ───────┼────────────────▶│   ├─ workload reconciler            │
 │                     │                 │   ├─ container driver  (containerd) │
-└─────────────────────┘                 │   ├─ microvm driver    (Firecracker)│
+└─────────────────────┘                 │   ├─ microvm driver    (in-process) │
                                         │   ├─ volume service    (LVM thin)   │
                                         │   └─ update service    (A/B)        │
                                         └─────────────────────────────────────┘
 ```
 
-`capsuled` is the *only* long-running process you write. Everything else (containerd, Firecracker, runc, the kernel) it supervises or shells out to.
+`capsuled` is the *only* long-running process you write. It contains the in-process KVM microVM engine directly (vCPUs and device models are goroutines inside capsuled) and supervises or shells out to containerd, runc, and the kernel.
 
 ## Disk layout
 
@@ -89,7 +89,7 @@ In dev mode (running `capsuled` on a Linux laptop, not as PID 1), most of the bo
 A workload is one row in SQLite. The `kind` enum picks which driver runs it:
 
 - `Container` → `runtime/container.Driver` (containerd + runc, devmapper snapshotter on the thin pool).
-- `MicroVM` → `runtime/microvm/firecracker.Driver` (Firecracker over KVM).
+- `MicroVM` → `runtime/microvm/vmm.Driver` (in-process pure-Go KVM engine in `vmm/`).
 
 The reconciler ticks every few seconds: read all workloads, ask each driver "what's the actual state?", compute the diff, drive forward. Crash recovery is the same as steady state — the diff handles it.
 
@@ -102,16 +102,55 @@ containerd creates a snapshot in the thin pool for the OCI image, runc starts th
 
 Volume mounts on a container are bind mounts: capsuled mounts `/dev/capsule/vol-<name>` at a host path (`/run/capsule/vol-<workload>-<volume>`), then injects an OCI bind mount entry into the runtime spec at the requested `mountPath`.
 
-### MicroVM path (smolvm-style)
+### MicroVM path
 
-Every microVM boots the *same* shared rootfs (`vm-shared.ext4` — busybox + runc + `capsule-guest` as `/sbin/init`). The user's OCI image is flattened into a per-VM payload disk (`payload.ext4`) attached as `/dev/vdb`. Inside the VM:
+MicroVMs run inside capsuled on an in-process pure-Go KVM engine (`vmm/`): no per-VM hypervisor process and no API socket. Each machine gets its own KVM VM/vCPU threads, virtio-mmio block/net/vsock/9p/virtio-fs devices, a 16550 serial UART, and an optional initramfs, all in capsuled's address space.
+
+### Image-as-rootfs mode (default)
+
+Image-mode microVMs boot the bundled shared kernel with a tiny initramfs
+containing `capsule-guest` as `/init` (built per VM from
+`/usr/share/capsule/capsule-guest`; no `/dev/vda` or runc inside the VM). The
+user's OCI image is flattened into a per-VM directory under
+`/perm/capsule/vms/<name>/payload` and exported directly as the VM's root
+filesystem over **virtio-fs or virtio-9p** (mount tag `capsule-rootfs`,
+chosen per workload with `microVm.rootfsTransport` or globally with
+`CAPSULE_VM_ROOTFS_TRANSPORT`; valid values `virtiofs` (default), `9p`,
+`legacy`).
 
 ```
-capsule-guest (PID 1, gRPC over vsock CID=3 port 52)
-  └─ runc run payload   ← user's container, mounted from /dev/vdb at /oci
+kernel + initramfs /init = capsule-guest
+  ├─ mount virtio-fs/9p tag capsule-rootfs at /newroot; switch_root (mount --move + chroot)
+  ├─ vsock gRPC agent (CID=3, port 52) keeps running from the new root
+  ├─ StartPayload: mount user volumes (virtio-blk /dev/vda, /dev/vdb, …) into the image root
+  └─ stage-2 helper: new PID/mount ns + fresh /proc, drop OCI User, exec entrypoint as PID 1
 ```
 
-Volume mounts on a microVM become additional virtio-blk drives (`/dev/vdc`, `/dev/vdd`, …). `capsule-guest` mounts each at the requested `mountPath` inside the VM's namespace before starting the payload.
+Because the OCI image directory is the root filesystem, the entrypoint is the
+VM's payload process itself (PID 1 in a new PID namespace) rather than a runc
+container; the hardware VM boundary replaces the container sandbox. The
+vsock agent stays alive for `Logs`/`Exec`/`Stop`. When the payload exits, the
+agent records the exit code, unmounts user volumes (flushing ext4 journals),
+and requests a clean VMM poweroff via the guest poweroff port. `Exec` runs
+commands in the VM's image root with the payload env (in the agent's PID
+namespace). User volume block devices start at `/dev/vda` because there is no
+rootfs/payload disk. `resolv.conf` is injected into the image directory if
+missing.
+
+### Legacy shared-rootfs mode
+
+Select `rootfs_transport: legacy` (or `CAPSULE_VM_ROOTFS_TRANSPORT=legacy`) to
+keep the pre-image-rootfs path: the VM boots `vm-shared.ext4` (busybox +
+runc + `capsule-guest` as `/sbin/init`), the image is mounted at `/oci` over
+virtio-9p (`capsule-payload`) or an ext4 `/dev/vdb` fallback, and capsule-guest
+runs the payload under runc. BYO-kernel/non-image-mode VMs (`kernelPath` +
+`rootfsPath`) always use this block-root path.
+
+The bundled kernel (`build/vmlinux`, built from `kernel/config` — Linux 6.1
+LTS, the Firecracker CI baseline plus built-in 9p/virtio-fs/FUSE) supports
+both transports; the old prebuilt CI kernel lacked 9p and fell back to ext4
+payload. Volume mounts on legacy microVMs follow the rootfs/payload drive
+order (`/dev/vdb`/`/dev/vdc`, …).
 
 Networking: TAP device on `br0`, static IP in `172.20.254.0/24`, kernel `ip=` cmdline. Outbound `MASQUERADE`. Port mappings via `iptables` DNAT tagged `capsule-vm:<name>`.
 
@@ -122,7 +161,7 @@ The host control surface (`Exec`, `Logs`, `Stop`) flows over the vsock to `capsu
 - **Container** — capsuled tails containerd's task IO files.
 - **MicroVM** — two paths:
   - `workload logs <name>` — payload stdout/stderr via the guest agent (vsock).
-  - `workload logs --serial <name>` — Firecracker serial console (kernel boot + `capsule-guest` + early failures). Use this when the guest agent isn't reachable.
+  - `workload logs --serial <name>` — VM serial console (kernel boot + `capsule-guest` + early failures). Use this when the guest agent isn't reachable.
 
 ## Volumes
 
@@ -146,8 +185,8 @@ Single bridge, `br0`, lives in the capsule's net namespace. The capsule's uplink
    ────────────────▶ NAT │   ├─ br0 (172.20.254.1)  │
                          │   │   ├─ veth-ctr-foo ──▶ container
                          │   │   ├─ veth-ctr-bar ──▶ container
-                         │   │   ├─ tap-vm-baz   ──▶ Firecracker microVM
-                         │   │   └─ tap-vm-qux   ──▶ Firecracker microVM
+                         │   │   ├─ tap-vm-baz   ──▶ microVM (in-process)
+                         │   │   └─ tap-vm-qux   ──▶ microVM (in-process)
                          │   └─ MASQUERADE on eth0 │
                          └──────────────────────────┘
 ```
@@ -170,7 +209,7 @@ Writes are serialized through one connection. The `core/` packages know nothing 
 cmd/
   capsuled/        — PID-1 daemon main
   capsulectl/      — operator CLI
-  capsule-guest/   — microVM PID-1 agent (vsock gRPC server, runs runc)
+  capsule-guest/   — microVM PID-1 agent (vsock gRPC server; image-rootfs entrypoint runner or legacy runc proxy)
 boot/              — early mounts, zombie reap, banner, supervised child spawn
 core/
   workload/        — kind-agnostic workload lifecycle
@@ -179,7 +218,9 @@ core/
   update/          — A/B update receive/stage/confirm/rollback
 runtime/
   container/       — containerd-backed driver
-  microvm/firecracker/ — Firecracker-backed driver
+  microvm/vmm/     — runtime.VMDriver adapter over the in-process engine
+vmm/               — standalone pure-Go KVM microVM engine (no Capsule imports)
+kernel/            — microVM vmlinux config/Dockerfile/build script/patches (Linux 6.1 LTS)
 controllers/       — gRPC handlers (proto ⇄ core)
 router/            — gRPC server wiring
 store/             — Store interface + sqlite + in-memory impls

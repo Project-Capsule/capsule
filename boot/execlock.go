@@ -14,6 +14,6 @@ import "sync"
 // by their owners.
 //
 // Not needed for container task processes (containerd owns those) or
-// the Firecracker VMM subprocess (its lifecycle is via fc.Machine, not
-// raw exec.Cmd).
+// the in-process VMM (it runs vCPUs and devices as goroutines, not child
+// processes).
 var ExecMu sync.Mutex

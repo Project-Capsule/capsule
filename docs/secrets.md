@@ -608,7 +608,7 @@ the edge schema; the `secrets` + `secret_refs` tables serve that role. The edge 
   encrypted-volumes provides `Wrap(master, plaintext)` / `Unwrap(master, blob)` — reused as-is.
 - Logic: new `core/secret/service.go`. `core/workload/` learns to call `secret.Inject(spec)`
   during workload start, which resolves all secret mounts and passes plaintext to the OCI
-  builder or Firecracker launcher.
+  builder or VM launcher.
 - File-form rotation: after `secret rotate`, the service walks `secret_refs` for all workloads
   that mount this secret as a file and rewrites the tmpfs file in each running workload's
   mount namespace via a file-write RPC to the container runtime.

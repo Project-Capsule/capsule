@@ -1,11 +1,12 @@
 //go:build linux
 
 // capsule-guest is PID 1 inside every Capsule-managed microVM. It does the
-// minimum required to turn a booted Firecracker VM into something capsuled
-// on the host can drive: early mounts, a vsock gRPC listener on port 52,
-// and implementations of the capsule.guest.v1.GuestAgent RPCs. The payload
-// OCI image lives on a separate block device (/dev/vdb) and is mounted
-// on demand when StartPayload is called.
+// minimum required to turn a booted VM into something capsuled on the host
+// can drive: early mounts, a vsock gRPC listener on port 52, and
+// implementations of the capsule.guest.v1.GuestAgent RPCs. The payload OCI
+// image is exposed either as a virtio-9p directory share (preferred) or a
+// separate block device (/dev/vdb, fallback) and is mounted on demand when
+// StartPayload is called.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,10 +24,21 @@ import (
 )
 
 // vsockPort is the AF_VSOCK port the agent listens on. capsuled on the host
-// dials it via the per-VM vsock unix socket at /run/capsule/vms/<id>/vsock_52.
+// dials it through the per-VM virtio-vsock device's host-side bridge.
 const vsockPort = 52
 
 func main() {
+	// Internal stage-2 re-exec: PID 1 of the payload's new PID namespace.
+	// Mounts a /proc bound to that namespace, drops privileges, and execs
+	// the user payload so it truly is PID 1 (and can see itself in /proc/1).
+	if len(os.Args) >= 2 && os.Args[1] == "__capsule_stage2" {
+		if err := runStage2(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "capsule-guest: stage2: %v\n", err)
+			os.Exit(127)
+		}
+		return
+	}
+
 	// Unambiguous first line — written via syscall directly to fd 2 so we
 	// can confirm capsule-guest is running even if log/slog setup is broken.
 	syscall.Write(2, []byte("capsule-guest: pid1 entered main\n"))
@@ -37,7 +50,7 @@ func main() {
 	}
 
 	// PID 1 must never return. On any fatal error, log and block forever
-	// so the Firecracker serial console captures the reason.
+	// so the VM serial console captures the reason.
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "capsule-guest: %v\n", err)
 		fmt.Fprintln(os.Stderr, "capsule-guest: init failed; blocking (reboot the VM to retry)")
@@ -55,9 +68,40 @@ func run() error {
 		return fmt.Errorf("early mounts: %w", err)
 	}
 
-	agent := newAgent()
-	go agent.reapLoop()
+	mode := detectRootfsMode()
+	if mode != "" && mode != "legacy" {
+		return runImageRootfs(mode)
+	}
+	return runLegacyAgent()
+}
 
+// detectRootfsMode reads capsule.rootfs=<transport> from the kernel command
+// line. Empty or "legacy" means the old shared-rootfs (/dev/vda) + runc
+// payload path; "9p" or "virtiofs" means booted from initramfs with the OCI
+// image directory as the root filesystem.
+func detectRootfsMode() string {
+	b, err := os.ReadFile("/proc/cmdline")
+	if err != nil {
+		return ""
+	}
+	for _, f := range strings.Fields(string(b)) {
+		if strings.HasPrefix(f, "capsule.rootfs=") {
+			return strings.TrimPrefix(f, "capsule.rootfs=")
+		}
+	}
+	return ""
+}
+
+// runLegacyAgent is the pre-image-rootfs path: capsule-guest is /sbin/init on
+// the shared rootfs and runs the payload through runc after StartPayload.
+func runLegacyAgent() error {
+	a := newAgent()
+	go a.reapLoop()
+	return serveAgent(a)
+}
+
+// serveAgent runs the vsock gRPC listener until the process exits.
+func serveAgent(a *agent) error {
 	lis, err := vsock.Listen(vsockPort, nil)
 	if err != nil {
 		return fmt.Errorf("vsock listen :%d: %w", vsockPort, err)
@@ -65,10 +109,10 @@ func run() error {
 	log.Printf("capsule-guest: vsock agent listening on :%d", vsockPort)
 
 	srv := grpc.NewServer()
-	capsulev1.RegisterGuestAgentServer(srv, agent)
+	capsulev1.RegisterGuestAgentServer(srv, a)
 
 	// Handle shutdown signals so we can at least log them, even though
-	// Firecracker usually kills us without warning.
+	// the host usually tears the VM down without a guest-side warning.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	go func() {

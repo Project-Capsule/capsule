@@ -6,7 +6,7 @@
 
 A minimal OS that runs **containers and microVMs** under one declarative gRPC API.
 
-Capsule is an immutable, single-binary-controlled Linux distribution. `capsuled` is PID 1 on every machine; it speaks gRPC on `:50000`. You `capsulectl apply -f workload.yaml` and the reconciler makes it so, whether the workload is a container or a Firecracker microVM.
+Capsule is an immutable, single-binary-controlled Linux distribution. `capsuled` is PID 1 on every machine; it speaks gRPC on `:50000`. You `capsulectl apply -f workload.yaml` and the reconciler makes it so, whether the workload is a container or a microVM (the microVM engine is an in-process pure-Go KVM VMM built into capsuled).
 
 It sits in a gap the existing ecosystem doesn't fill:
 

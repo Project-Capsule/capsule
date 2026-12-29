@@ -9,11 +9,12 @@ Walk this checklist top-to-bottom on a running capsule and every item is a green
 - **Boot** — `make image && make qemu`; `capsuled` runs as PID 1, mounts /perm, brings up eth0, supervises containerd, listens on :50000 over TLS 1.3.
 - **Auth (mTLS + adopt + EdDSA JWT)** — `capsuled` generates `/perm/tls/server.{crt,key}` on first boot; `capsulectl adopt <host>` pins the server fingerprint TOFU and enrolls the operator's pubkey via the boot-time claim window (zero keys + 30-min timer). Every subsequent RPC requires a per-call EdDSA JWT; replay-protected by a JTI cache. `auth/doc.go` is the source of truth.
 - **Containers** — `capsulectl apply -f` → `containerd` pulls + runs. Host networking works. Bridge networking via CNI works with port mappings (container port ↔ host port via CNI portmap plugin).
-- **MicroVMs** — Firecracker-backed, smolvm-style: shared rootfs + per-VM OCI payload ext4 + vsock agent. `capsulectl exec -t alpine-vm -- /bin/sh` gives you a real interactive shell inside runc inside the VM. `--serial` streams kernel+firecracker output for debugging.
+- **MicroVMs** — in-process pure-Go KVM engine (`vmm/`). Image-mode VMs boot a Capsule-built Linux 6.1 kernel with a tiny initramfs containing `capsule-guest`; the flattened OCI image directory is exported directly as the VM's root filesystem over **virtio-fs (default) or virtio-9p** (mount tag `capsule-rootfs`), and the entrypoint is exec'd as PID 1 by a stage-2 helper (no `/dev/vda` rootfs, no payload.ext4, no runc; the hardware VM boundary replaces the container sandbox). The vsock agent survives switch_root for logs/exec/stop and user volumes attach as virtio-blk (`/dev/vda`, …), mounted into the image root before payload start. The old shared-rootfs (`vm-shared.ext4`) + runc payload path remains for BYO-kernel/non-image-mode VMs and via `rootfsTransport: legacy`. No per-VM hypervisor process or API socket. `--serial` streams kernel+capsule-guest serial output for debugging.
 - **MicroVM port mapping** — iptables DNAT tagged with `capsule-vm:<workload>` comment; teardown finds + removes. Tested with nginx on :8080 reachable via curl.
 - **MicroVM NAT / DNS** — MASQUERADE rule for `172.20.0.0/16`; capsule-guest injects a default `/etc/resolv.conf` (`1.1.1.1`, `8.8.8.8`) into the OCI payload if absent.
 - **Volumes, unified** — thin LVs in VG `capsule` at `/dev/capsule/vol-<name>`, ext4 formatted. Containers mount directly; VMs attach as virtio-blk. Same block device, one mounter at a time.
-- **Storage substrate** — `/perm` is a plain LV in the capsule VG; user volumes are thin LVs in the sibling `thinpool`. VG is initialized on first boot if the PERM partition is blank. (VM payload disks are still flatten-to-ext4 today; unifying them into the thin pool is tracked in Next §2.)
+- **Storage substrate** — `/perm` is a plain LV in the capsule VG; user volumes are thin LVs in the sibling `thinpool`. VG is initialized on first boot if the PERM partition is blank. (VM payloads are flattened directories exported as the VM rootfs over virtio-fs or virtio-9p; the legacy path also supports ext4 payload fallback; unifying payload snapshots into the thin pool is tracked in Next §2.)
+- **Custom VM kernel** — `kernel/config` + `kernel/Dockerfile` + `kernel/build.sh` build the microVM `vmlinux` from Linux 6.1 LTS in Docker (Firecracker CI config baseline plus built-in `CONFIG_NET_9P{,_VIRTIO}`, `CONFIG_9P_FS`, `CONFIG_VIRTIO_FS`, `CONFIG_FUSE_FS`). `make image` / `make update-bundle` automatically stage `build/vmlinux` (clean checkouts build it; `VMLINUX=/path` overrides).
 - **Lifecycle** — `workload stop / start / restart`; `desired_state=STOPPED` persists across capsule reboots.
 - **Logs + Exec** — container workloads via containerd; MicroVM workloads via the vsock agent (`capsule.v1.GuestAgent`). Same `capsulectl` commands, kind-transparent.
 - **`workload cp`** — scp-style file/directory copy in and out of containers and MicroVMs (kubectl-style tar-pipe through Exec; see "Gotchas" below for the rewrite tracked).
@@ -34,24 +35,22 @@ Designs we've committed to *on paper* but not yet started building. Each is its 
 
 - **[docs/encrypted-volumes.md](docs/encrypted-volumes.md)** — Per-volume LUKS2 with a TPM-sealed node master, recovery codes printed once at create/init. The full failure-mode matrix is in the doc.
 - **[docs/external-disks.md](docs/external-disks.md)** — Pools as a first-class concept: attach / adopt / detach secondary and external (USB) disks, with optional whole-pool or per-volume encryption. Companion to encrypted-volumes.
-- **[docs/pci-devices.md](docs/pci-devices.md)** — Operator-registered device passthrough for containers (GPUs, FPGAs, USB-serial). v1 is containers-only; microVM passthrough waits on a non-Firecracker backend (see Next #7).
+- **[docs/pci-devices.md](docs/pci-devices.md)** — Operator-registered device passthrough for containers (GPUs, FPGAs, USB-serial). v1 is containers-only; microVM passthrough waits on PCI/virtio-gpu support in the VMM (see Next #7).
 - **[docs/fabric.md](docs/fabric.md)** — A WireGuard mesh between capsules with declarative per-workload allow-list policy. Stable cross-host workload IPs in `100.64.0.0/10`. Default-deny. Operator-driven enrollment, no central control plane.
 - **[docs/edge.md](docs/edge.md)** — Exposing fabric workloads to the public internet via a capsule-managed Caddy. Direct DNS or behind a cloud LB / CDN. Builds on the fabric proposal.
 - **[docs/live-migration.md](docs/live-migration.md)** — Operator-orchestrated migration between capsules for containers and microVMs: CRIU paths, optional backend snapshots, and LVM-thin volume transfer/cutover.
 
 ## Next (in rough priority order)
 
-### 0. Jailer hardening for Firecracker (HIGH PRIORITY)
+### 0. VMM isolation / hardening (HIGH PRIORITY for multi-tenant)
 
-Today `runtime/microvm/firecracker/driver.go` launches the `firecracker` binary directly as a subprocess of capsuled (which runs as PID 1, root, all caps). We get KVM + Firecracker's built-in seccomp for free, and that's genuinely strong — but Firecracker ships a companion `jailer` binary (already installed in the image at `/usr/bin/jailer`) that we're not using. Wiring it up gives defense-in-depth if anyone ever finds a KVM escape:
+The in-process Go VMM runs vCPU threads and device models inside capsuled's address space (PID 1, root). That eliminates the old per-VM subprocess attack surface and socket, but it also means the VMM shares capsuled's memory, capabilities, and crash domain. Before running untrusted multi-tenant workloads, consider defense-in-depth:
 
-- chroot per VM
-- network / PID / mount namespaces around each VMM
-- cap drops (VMM stops being root)
-- cgroup memory/CPU limits on the VMM process
-- extra seccomp policy layer
+- a restricted helper process per VM (or a set of VMs) with seccomp and minimal caps, moving the KVM/device code out of PID 1
+- cgroup memory/CPU limits around that helper
+- keeping KVM device access and host-side file descriptors narrowly scoped
 
-For single-tenant homelab the current setup is fine. This matters most if/when we run untrusted workloads, multi-tenant, or compliance-adjacent workloads. Not a rewrite — swap `fc.VMCommandBuilder{}.WithBin(...)` for the jailer path and configure `fc.Config.JailerCfg`. ~1 day of work.
+For single-tenant homelab the current embedded engine is acceptable; this matters most if/when we run untrusted workloads, multi-tenant, or compliance-adjacent workloads. The `vmm/` package is deliberately dependency-free so it can be lifted into a helper process later.
 
 ### 1. Resource limits on MicroVMs
 
@@ -61,11 +60,11 @@ Expose `resources: { cpuMillis, memoryMib, pidsMax }` in `MicroVMSpec`. Translat
 
 **Natural follow-up to the LVM thin migration** — the user-volume half landed and was verified end-to-end on the VPS; the VM-payload half was explicitly deferred because of a containerd/LVM ownership clash documented below. Pick this up when you're next in the storage code; ~2 days of work on top of the groundwork already in place.
 
-Today user volumes live in the capsule VG's thin pool, but VM payload disks still go through the pre-LVM flatten-to-ext4 path (~30 s on alpine; no block-level CoW between identical VMs). The right architecture (fly.io pattern) is to put VM payloads in the same thin pool via containerd's devmapper snapshotter so 10 identical VMs share image blocks until they write.
+Today user volumes live in the capsule VG's thin pool, but VM payloads are still flattened directories exported as the VM rootfs over virtio-fs (default) or virtio-9p (legacy mode also has an ext4 fallback for old kernels); there is no block-level CoW between identical VMs. The right architecture (fly.io pattern) is to put VM payloads in the same thin pool via containerd's devmapper snapshotter so 10 identical VMs share image blocks until they write.
 
 Blocker: containerd's devmapper snapshotter wants to own a thin pool's device-id allocation. LVM-managed pools don't expose the internal `-tpool` dm device usefully, and the LVM-visible pool LV rejects the thin-pool messages containerd sends. Fix is to create the thin pool via `dmsetup` directly (data + metadata LVs backing it, still LVM-managed, but the pool target itself is dmsetup-constructed). Then `pool_name` in containerd config matches a dm device containerd fully owns.
 
-Scope: rework `boot/boot_linux.go:initializeCapsuleVG` to create raw `thinmeta`/`thindata` LVs and then `dmsetup create capsule-thinpool` over them. Re-enable devmapper as default snapshotter in `image/etc/containerd-config.toml`. Revert `runtime/microvm/firecracker/image.go:preparePayloadDisk` to the snapshot-prepare path (git history has the version — the commit that this note first appeared in also contains the snapshot-based implementation that was reverted). Re-verify end-to-end on the VPS with two identical alpine VMs: the second should boot under 5 s and `lvs` should show the thin pool dedup'ing extents.
+Scope: rework `boot/boot_linux.go:initializeCapsuleVG` to create raw `thinmeta`/`thindata` LVs and then `dmsetup create capsule-thinpool` over them. Re-enable devmapper as default snapshotter in `image/etc/containerd-config.toml`. Rework `runtime/microvm/vmm/image.go:preparePayload` to use the snapshot-prepare path (git history has an earlier snapshot-based implementation that was reverted). Re-verify end-to-end on the VPS with two identical alpine VMs: the second should boot under 5 s and `lvs` should show the thin pool dedup'ing extents.
 
 ### 3. Volume data lifecycle (builds on LVM thin)
 
@@ -97,9 +96,9 @@ Accumulated lint/dead code spotted in passing. Batch into a single cleanup PR wh
 
 The reachability piece is its own proposal: [docs/fabric.md](docs/fabric.md) — a WireGuard mesh between capsules with declarative per-workload allow-list policy. And the natural follow-up, [docs/edge.md](docs/edge.md), exposes fabric workloads to the public internet via a Caddy-on-Capsule edge. Fleet fan-out at the CLI layer and the fabric at the network layer are independent work — either can ship first — but they meet at `capsulectl fabric enroll <a> <b>`, which is the first CLI verb that takes two capsules.
 
-### 7. Alternate MicroVM backends
+### 7. MicroVM device passthrough / alternate backends
 
-Reserved slots in `MicroVMBackend`: `SMOLVM`, `QEMU`. Adding a QEMU driver unlocks **virtiofs** for volume sharing (if we ever want it) and **PCI passthrough** (for GPU/NIC workloads on real hardware). The motivating use case and the operator-facing shape are designed in [docs/pci-devices.md](docs/pci-devices.md) — v1 of that proposal is containers-only specifically because Firecracker has no PCI bus; bringing up smolvm/libkrun is what unblocks microVM passthrough.
+`VMMBackend` reserves a slot for an alternate backend, while the built-in in-process VMM remains the default. Extending the in-process engine with **virtio-gpu** or **PCI/VFIO passthrough** (or adding an alternate backend) unlocks GPU/NIC workloads inside microVMs. The motivating use case and the operator-facing shape are designed in [docs/pci-devices.md](docs/pci-devices.md) — v1 of that proposal is containers-only because the current VMM exposes only virtio-mmio devices and no PCI bus.
 
 ### 8. Prebuilt capsule-debug image
 
@@ -118,11 +117,37 @@ Things that currently work but are brittle, hacky, or "good enough for now."
 
 ### MicroVM lifecycle
 
-- **TAP teardown race** was hit and fixed: Firecracker's `m.StopVMM` sends SIGTERM and returns; the TAP device was still open when `ip link del` ran. Now we `m.Wait()` for the process to exit before teardownTAP, and `setupTAP` has a nuke-and-retry path for stale busy TAPs. If this bites again in a new way, look at the same area.
-- **vsock.uds file lingers** on Firecracker crash. Driver pre-unlinks `vsock.uds` and `api.sock` on every Start. Same for the payload disk dir.
-- **Exec -t over vsock has no window-resize** — we get the ExecResize message from the client but runc's CLI has no way to forward it mid-session. Needs a console-socket protocol. Low priority — most interactive use is `-t` for a short command; real sessions via `capsulectl exec` work with 80x24.
+- **In-process VMs die with capsuled.** VMs are goroutines inside capsuled, so a capsuled restart drops every running VM (there is no zombie-VM reconnection problem); the reconciler recreates them from desired state on the next tick. `Stop()` tears down vCPU threads and closes the TAP fd before `teardownTAP`, and `setupTAP` retains its nuke-and-retry path for stale busy TAPs.
+- **Payload directory on `/perm` must be cleaned up.** The flattened OCI payload directory lives at `/perm/capsule/vms/<name>/payload` for the VM's lifetime (in legacy mode also `payload.ext4` when the kernel lacks 9p); the per-VM initramfs lives under the `/run` state dir. `Remove` deletes both; a capsuled crash before Remove can leave stale payload artifacts that the next apply overwrites/cleans.
+- **Custom kernel build + ACPICA patch.** The bundled `build/vmlinux` is Linux 6.1.128 from `kernel/config`, with built-in 9p, virtio-fs/FUSE and CGROUP_BPF. Because the Firecracker-derived config has `CONFIG_PCI=n`, `kernel/patches/acpi-skip-pci-config-space.patch` makes ACPICA skip installing its default PCI config-space handler; without it `acpi_ev_install_region_handlers` returns `AE_BAD_PARAMETER` and the kernel refuses to load any ACPI tables (hiding the LNRO0005 virtio-mmio devices). `make image` builds/stages `build/vmlinux` automatically; `VMLINUX=/path` overrides.
+- **Exec -t over vsock has no window-resize** — we get the ExecResize message from the client but the exec backend has no way to forward it mid-session. Needs a console-socket protocol. Low priority — most interactive use is `-t` for a short command; real sessions via `capsulectl exec` work with 80x24. In image-rootfs mode the payload runs as PID 1 of its own PID/mount namespace while `exec` commands run in the agent's mount namespace/root (same image + mounted volumes); in legacy mode exec still runs under runc in the payload namespace.
 - **Guest ready timeout is 60s**, generous to cover contended cloud VMs. Could be smarter (e.g., adapt based on kernel boot time).
-- **Volume-flush on Stop depends on in-memory `d.vms[name]`.** `agent.Stop` now unmounts every user volume before returning so ext4 commits its journal before Firecracker dies — but it only fires when `Driver.Remove` dials the guest agent over the existing in-memory `guestConn`. If capsuled was restarted (zombie VM still running, in-memory `d.vms` map empty), `Remove` falls through to `Shutdown`/`StopVMM` directly and the umount never happens → silent data loss recurs. Fix shape: have `Remove` re-dial the guest agent fresh from `<vmDir>/vsock.uds` when the in-memory entry is missing. Tied to the broader "reconnect to live VMs after capsuled restart" gap (today the reconciler will try to *create* a second VM with the same name and fail at TAP/socket conflicts).
+- **Volume-flush on Stop relies on the guest agent.** `agent.Stop` unmounts every user volume before returning so ext4 commits its journal before the VM is torn down; the driver sends Stop over the in-memory `guestConn` before `Machine.Shutdown`. Because VMs do not survive a capsuled restart, there is no zombie VM whose guest unmount can be skipped; a host crash still relies on ext4 journal replay. If the in-memory VM entry is gone, `Remove` simply tears down deterministic resources (TAP, port rules, payload dir).
+
+### MicroVM rootfs transport benchmark (2026-12-28, VPS nested KVM, alpine:3.20, 1 vCPU/512 MiB)
+
+Identical workloads over the flattened OCI rootfs directory. Lower is better for tree-walk; higher is better for throughput.
+
+| Metric | virtio-fs (default) | 9p |
+|---|---|---|
+| apply → Running | 23606 ms | 23745 ms |
+| kernel boot (first serial → Run /init) | 16.37 s | 16.46 s |
+| dd write 200 MB `conv=fsync` | **47.6 MB/s** | 45.9 MB/s |
+| dd read 200 MB (guest caches dropped) | 62.8 MB/s | **98.7 MB/s** |
+| create 500 files/20 dirs | **13.4 s** | 17.5 s |
+| walk 500 files/20 dirs (`find -type f`) | **1.62 s** | 4.45 s |
+| 2nd VM boot while first runs | **23447 ms** | 24102 ms |
+| 2 VMs concurrent dd write (per-VM) | 20.4 / 24.0 MB/s | **26.5 / 25.6 MB/s** |
+
+Recommendation: **virtio-fs as the default rootfs transport.** Boot time is
+equal, metadata-heavy operations (tree walk 2.7× faster, file creation 1.3×
+faster) matter most for a root filesystem (exec/loader/library lookups), and
+single-VM write throughput is slightly higher. 9p remains selectable
+(`rootfsTransport: 9p` / `CAPSULE_VM_ROOTFS_TRANSPORT=9p`) and is better for
+large sequential reads and aggregate parallel-write throughput on this
+single-request-queue synchronous FUSE server; making the FUSE server dispatch
+requests off the vCPU thread / multiple request queues is the next optimization
+to close that gap.
 
 ### Volumes
 
@@ -137,8 +162,8 @@ Things that currently work but are brittle, hacky, or "good enough for now."
 - **Buildkit + `mknod`** — overlayfs doesn't allow character-device mknod in Docker RUN, so `vm-shared.ext4` dev nodes are injected via `debugfs` after `mkfs.ext4 -d`. Requires `e2fsprogs-extra` in the rootfs. Works but unusual enough to be surprising.
 - **SCP with `-C` (compression) corrupts 2.7 GB disk.raw uploads** on at least one macOS→Linux path we hit. Use `scp` (no -C) for disk.raw. Needs investigation — may be an ssh client bug.
 - **pack.sh preserves /perm across rebuilds** by extracting the existing disk.raw's partition 3 before repacking. If someone runs `make clean` they wipe all capsule state. Make sure that's intended before ripping it out.
-- **Firecracker is apt-less.** We pull a static upstream release tarball (`v1.10.1`) in the Dockerfile. Bump pins carefully — `firecracker-go-sdk v1.0.0` was verified against this.
-- **Firecracker CI kernel 6.1.128** is required for `CONFIG_CGROUP_BPF=y` (runc 1.2+). The old 4.14 quickstart kernel doesn't have BPF cgroup support and `runc run` fails with `bpf_prog_query(BPF_CGROUP_DEVICE): invalid argument`. Don't swap back.
+- **VMM engine is pure Go.** `vmm/` imports only the standard library and `golang.org/x/sys` (plus `github.com/hugelgupf/p9` for the 9p server); the virtio-fs FUSE server is plain structs over the virtqueue with no new dependencies. It must never gain cgo/libc dependencies or import other Capsule packages, so it stays extractable.
+- **Bundled VM kernel 6.1.128** is required for `CONFIG_CGROUP_BPF=y` (runc 1.2+ legacy path). The old 4.14 quickstart kernel doesn't have BPF cgroup support and `runc run` fails with `bpf_prog_query(BPF_CGROUP_DEVICE): invalid argument`. Don't swap back. Source config and build live in `kernel/`.
 
 ### Daemon / reconciler
 

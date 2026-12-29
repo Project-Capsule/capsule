@@ -30,7 +30,7 @@ import (
 	"github.com/geekgonecrazy/capsule/router"
 	"github.com/geekgonecrazy/capsule/runtime"
 	containerRT "github.com/geekgonecrazy/capsule/runtime/container"
-	firecrackerRT "github.com/geekgonecrazy/capsule/runtime/microvm/firecracker"
+	vmmRT "github.com/geekgonecrazy/capsule/runtime/microvm/vmm"
 	"github.com/geekgonecrazy/capsule/store"
 	"github.com/geekgonecrazy/capsule/store/memory"
 	"github.com/geekgonecrazy/capsule/store/sqlite"
@@ -369,7 +369,7 @@ func main() {
 	// --- runtime drivers ---
 	var vmDriver runtime.VMDriver
 	if isPID1 && !bootResult.InstallerMode {
-		vmDriver = firecrackerRT.New()
+		vmDriver = vmmRT.New()
 	}
 
 	// --- core + controllers ---

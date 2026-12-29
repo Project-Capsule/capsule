@@ -167,7 +167,7 @@ func main() {
 		fs := flag.NewFlagSet("workload logs", flag.ExitOnError)
 		follow := fs.Bool("f", false, "stream new output until Ctrl-C")
 		tail := fs.Int("n", 0, "show the last N lines before streaming")
-		serial := fs.Bool("serial", false, "MicroVM only: stream the VM serial console (kernel boot, capsule-guest, Firecracker) instead of the payload log")
+		serial := fs.Bool("serial", false, "MicroVM only: stream the VM serial console (kernel boot, capsule-guest) instead of the payload log")
 		_ = fs.Parse(flagTokens)
 		if len(positionals) < 1 {
 			err = errors.New("workload logs requires a name")

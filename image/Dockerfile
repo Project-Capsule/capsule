@@ -9,7 +9,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w -X main.version=${CAPSULE_VERSION}" \
       -o /out/capsuled ./cmd/capsuled
 # capsule-guest: PID 1 inside image-mode microVMs. Static, tiny, injected
-# into the per-VM ext4 rootfs by the firecracker driver at apply time.
+# into the shared VM rootfs image at build time.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w" \
       -o /out/capsule-guest ./cmd/capsule-guest
@@ -23,7 +23,7 @@ FROM alpine:3.23 AS rootfs
 # (dm_mod, NIC drivers, KVM, …), which manifests at boot as "/perm
 # mount failed: /dev/mapper/control: No such device" and a dead NIC.
 # Keep this in lockstep with Dockerfile.packer's LINUX_LTS_VERSION.
-ARG LINUX_LTS_VERSION=6.18.32-r0
+ARG LINUX_LTS_VERSION=6.18.40-r0
 RUN apk add --no-cache \
       iproute2 \
       iptables \
@@ -55,30 +55,14 @@ RUN apk add --no-cache \
 # Alpine ships CNI plugins at /usr/libexec/cni; CNI's default lookup is
 # /opt/cni/bin. Symlink so standard tooling (go-cni) finds them.
 RUN mkdir -p /opt/cni && ln -sf /usr/libexec/cni /opt/cni/bin
-# Firecracker for MicroVM workloads. Alpine's testing repo doesn't
-# reliably ship it, so pull a static release binary from upstream.
-ARG FC_VERSION=v1.10.1
-RUN set -eux; \
-    wget -q "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-x86_64.tgz" -O /tmp/fc.tgz; \
-    tar -xzf /tmp/fc.tgz -C /tmp; \
-    install -m 0755 "/tmp/release-${FC_VERSION}-x86_64/firecracker-${FC_VERSION}-x86_64" /usr/bin/firecracker; \
-    install -m 0755 "/tmp/release-${FC_VERSION}-x86_64/jailer-${FC_VERSION}-x86_64"       /usr/bin/jailer; \
-    rm -rf /tmp/fc.tgz "/tmp/release-${FC_VERSION}-x86_64"
-# Bundled Firecracker-compatible vmlinux. We use the Firecracker CI kernel
-# (6.1.128) instead of the older quickstart kernel (4.14, 2021) because
-# runc 1.2+ requires CONFIG_CGROUP_BPF=y to set up the cgroup v2 device
-# controller — missing in the quickstart kernel. The CI build has
-# CGROUP_BPF, CGROUP_DEVICE, VSOCKETS, VIRTIO_VSOCKETS, DEVTMPFS,
-# UNIX98_PTYS, plus all the virtio block/net drivers we need.
-#
-# Source: https://github.com/firecracker-microvm/firecracker/blob/main/docs/kernel-policy.md
-ARG VMLINUX_VERSION=6.1.128
-ARG VMLINUX_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.12/x86_64/vmlinux-${VMLINUX_VERSION}
-RUN set -eux; \
-    mkdir -p /usr/share/capsule; \
-    wget -q "${VMLINUX_URL}" -O /usr/share/capsule/vmlinux; \
-    chmod 0644 /usr/share/capsule/vmlinux
-
+# Bundled vmlinux for MicroVM workloads. Built from the Capsule-owned kernel
+# config (kernel/config + kernel/Dockerfile) via `make vmlinux` /
+# kernel/build.sh: Linux 6.1 LTS with built-in 9p, virtio-fs/FUSE, virtio
+# block/net/vsock, CGROUP_BPF, and initramfs support. The artifact is staged
+# at build/vmlinux by the Makefile/image build script (clean checkouts build
+# it locally in Docker automatically); override with VMLINUX=/path/to/vmlinux.
+COPY build/vmlinux /usr/share/capsule/vmlinux
+RUN chmod 0644 /usr/share/capsule/vmlinux
 # Bundled runc for running the OCI payload inside the microVM. capsule-guest
 # shells out to this binary for StartPayload/Exec/Stop. The static release
 # from upstream is what we want — no CGO, no dynamic libs.
@@ -143,8 +127,8 @@ RUN chmod 0755 /sbin/init /usr/bin/runc && \
     mkdir -p /oci /proc /sys /dev /run /tmp /sys/fs/cgroup
 
 # Back in the main rootfs: pack the vmroot tree into a single ext4 image
-# that the firecracker driver passes as the root block device for every
-# microVM. 128 MiB is plenty for busybox + capsule-guest + mount points.
+# that the VMM exposes as the root block device for every microVM. 128 MiB
+# is plenty for busybox + capsule-guest + mount points.
 #
 # Device nodes are created via `debugfs` AFTER mkfs, because `mknod` for
 # character devices fails over Docker's overlayfs (no CAP_MKNOD). debugfs

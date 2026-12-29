@@ -20,7 +20,7 @@ The motivating workload is an **Intel Arc Pro B50** for AI/inference workloads, 
 
 ## Non-goals (v1)
 
-- **microVM passthrough.** Firecracker can't, full stop. Documented below; planned via smolvm/libkrun in a follow-up.
+- **microVM passthrough.** The in-process Go VMM currently exposes only virtio-mmio devices (no PCI bus, VFIO, or virtio-gpu). Documented below as future VMM work.
 - **vGPU / SR-IOV slicing.** Carving one physical GPU into N virtual GPUs is its own stack (`xe` doesn't expose VFIO-mdev yet; SR-IOV on Arc is firmware-gated). Defer.
 - **Exclusive-mode reservations.** Telling capsuled "this container *owns* the GPU and nothing else may touch it" is a useful future feature for workloads that hate noisy-neighbor; v1 is sharing-only.
 - **Tiers 2/3/4 of the driver-tier story.** v1 ships only Tier 1 (drivers baked into the image alongside `linux-lts`). The driver-pack mechanism, system-workload-as-driver-container, and custom-kernel options are designed below and explicitly deferred.
@@ -28,13 +28,12 @@ The motivating workload is an **Intel Arc Pro B50** for AI/inference workloads, 
 
 ## Why microVMs can't do this today
 
-This is the load-bearing constraint that pushes v1 to containers-only. Firecracker is **architecturally incapable** of GPU or any PCIe passthrough — not "missing a flag," not "unimplemented":
+This is the load-bearing constraint that pushes v1 to containers-only. The current in-process Go VMM (`vmm/`) exposes **no PCI bus to the guest** — only virtio-mmio devices: virtio-block, virtio-net, virtio-vsock, and virtio-9p:
 
-- Firecracker exposes **no PCI bus to the guest**. Only virtio-mmio devices: virtio-block, virtio-net, virtio-vsock, virtio-rng, virtio-balloon. That's the entire device list.
-- There is no VFIO support, no IOMMU plumbing, no `-device vfio-pci` equivalent. The Firecracker maintainers have closed every PCI/VFIO RFE on the project; passthrough is explicitly out of scope.
+- There is no PCIe root complex, no VFIO support, and no IOMMU plumbing in the VMM.
 - There is no virtio-gpu device either, so even Vulkan-over-virtio (the shared-GPU-without-passthrough trick) is unavailable.
 
-This is the right choice for Firecracker's stated mission (serverless functions in seconds, locked-down attack surface). It is the wrong choice for "give my AI VM a GPU." The fix is **a different VMM** for the GPU workload path, not a Firecracker patch — see *Future: microVMs via smolvm/libkrun* below.
+That small device model is deliberate for security and simplicity, but it means "give my AI VM a GPU" needs **new device models in the VMM** (or a future backend driver behind `VMDriver`), not a configuration flag — see *Future: microVMs with device passthrough* below.
 
 ## The driver question
 
@@ -161,23 +160,22 @@ containerd / runc do the rest. The container sees `/dev/dri/renderD128` and `/de
 | Device removed from registry but a workload's spec still names it | At next apply, the workload errors with "unknown device 'gpu0'" | Operator either re-adds the registry entry or removes the device from the workload spec |
 | `xe` and `i915` race to claim the same PCI device     | Whichever wins owns it. On a B50, only `xe` should match the PCI ID — this shouldn't happen | If it does: `/etc/modprobe.d/capsule-xe.conf` with `blacklist i915` for cards we've explicitly committed to `xe` |
 
-## Future: microVMs via smolvm / libkrun
+## Future: microVMs with device passthrough
 
 Out of scope for v1, sketched here so the v1 design doesn't paint us into a corner.
 
-**Two complementary mechanisms** libkrun exposes that Firecracker doesn't:
+**Two complementary mechanisms** the in-process Go VMM could grow:
 
-1. **VFIO passthrough.** Bind the GPU to `vfio-pci` on the host, hand the BDF to libkrun, guest gets exclusive access via a real PCIe device. Same model as QEMU/Cloud-Hypervisor passthrough. Needed for: oneAPI compute, OpenVINO inference, anything that wants the full Intel Arc userspace stack inside the guest.
-2. **virtio-gpu / Venus.** Vulkan-over-virtio. Host keeps the kernel driver, guest sees a virtual Vulkan device, multiple guests can share one GPU. Useful for Vulkan-compute workloads and any rendering. smolvm already supports this on the host side; what's missing is exposing it through smolvm's CLI/Smolfile.
+1. **VFIO passthrough.** Bind the GPU to `vfio-pci` on the host, hand the BDF to the VMM, guest gets exclusive access via a real PCIe device. This requires adding PCIe/IOMMU support to the VMM (`vmm/kvm` + a PCI bus model). Needed for: oneAPI compute, OpenVINO inference, anything that wants the full Intel Arc userspace stack inside the guest.
+2. **virtio-gpu / Venus.** Vulkan-over-virtio. Host keeps the kernel driver, guest sees a virtual Vulkan device, multiple guests can share one GPU. Useful for Vulkan-compute workloads and any rendering. This is a virtio-mmio device model added to `vmm/virtio/`.
 
-What this would look like in Capsule:
+What this could look like in Capsule:
 
-- A second microVM driver: `runtime/microvm/smolvm/` alongside `runtime/microvm/firecracker/`. Same `Driver` interface.
-- capsuled routes microVM workloads with `devices:` (or a `gpu: { mode: shared|passthrough }` block) to the smolvm driver. Everything else stays on Firecracker — Firecracker is still the right call for the "fast tiny VM, no hardware" case.
+- Extend the in-process VMM's virtio-mmio device set with a virtio-gpu device and/or a VFIO-backed PCI bus. Same `VMDriver` interface (`runtime/microvm/vmm`).
+- capsuled routes microVM workloads with `devices:` (or a `gpu: { mode: shared|passthrough }` block) to that capability. Workloads without hardware devices continue using the core virtio-mmio VMM.
 - The device registry is reused as-is. Mode `shared` → Venus path. Mode `passthrough` → VFIO path. capsuled handles the host-side prep (binding to `vfio-pci`, releasing back to `xe` on workload stop).
-- libkrun ships VFIO support upstream; smolvm needs a CLI/config surface to expose it. Since we contribute to smolvm, this work happens there and lands in Capsule once it's available.
 
-We deliberately don't add Cloud Hypervisor or QEMU as a third VMM — smolvm covers the same ground via libkrun and we already have an upstream relationship there.
+We deliberately don't add a separate external VMM process today: the in-process Go VMM is the engine to extend (or replace behind the same driver interface) when hardware passthrough becomes a requirement.
 
 ## When the host doesn't have the driver
 
@@ -270,4 +268,4 @@ v1 likely doesn't enable secure boot by default, so this is a future-work surfac
 - Image: `image/etc/modules-load.d/capsule.conf` (already proposed in encrypted-volumes.md) grows entries for graphics modules — `xe` is the relevant one for Arc Pro B50; `i915` for older Intel discrete; `amdgpu` for AMD discrete. Auto-load is best-effort: if the hardware isn't present, `modprobe` no-ops harmlessly.
 - CLI: `capsulectl device {add,remove,list,get,suggest}`. `workload apply` validates device references at submission, not at runtime, so manifests fail fast.
 
-Containers driver is the only runtime that changes. microVM driver (Firecracker) explicitly errors out if a workload declares `devices:` — pointing the operator at this doc.
+The containers driver is the runtime that changes in v1. The microVM driver (in-process Go VMM) does not expose a `devices:` passthrough path; hardware passthrough for microVMs is the future VMM work described above.

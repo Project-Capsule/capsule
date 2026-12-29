@@ -160,8 +160,8 @@ const (
 // OpenLogs returns a ReadCloser streaming the requested log for a
 // workload. Dispatches by kind + source: containers open the on-disk
 // log file from the container driver; VMs stream from the guest agent
-// (payload) or the Firecracker serial capture (serial). Caller must
-// Close when done.
+// (payload) or the VMM serial capture (serial). Caller must Close when
+// done.
 func (s *Service) OpenLogs(ctx context.Context, name string, follow bool, tailLines int, source LogSource) (io.ReadCloser, error) {
 	w, err := s.store.Workloads().Get(ctx, name)
 	if err != nil {

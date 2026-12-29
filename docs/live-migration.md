@@ -9,7 +9,7 @@ Capsule today is single-node by design: workloads, memory state, and local thin-
 1. **Containers:** host-level CRIU checkpoint/restore.
 2. **MicroVMs:** two-tier strategy
    - **Portable baseline:** run CRIU *inside the guest* against the payload container (`capsule-guest` + runc), then restore on destination.
-   - **Backend-specific fast path:** Firecracker snapshot/restore where available for near-zero downtime VM-state transfer.
+   - **Backend-specific fast path:** VMM snapshot/restore where a backend supports it (the current in-process engine has no snapshot/restore API yet).
 
 For storage, use the current LVM thin substrate: snapshot, pre-seed destination volume, copy dirty delta at cutover, then switch execution.
 
@@ -19,7 +19,7 @@ The key design choice is orchestration scope: **capsules do not become globally 
 
 - It matches Capsule's current architecture: one capsule is autonomous, and multi-node logic is additive.
 - It keeps migration explicit and debuggable: no hidden distributed controller.
-- It supports both current Firecracker microVMs and future runtimes.
+- It supports both current in-process microVMs and future runtimes.
 - It takes advantage of existing building blocks already used by Capsule:
   - thin-LV volumes,
   - `capsule-guest` in microVMs,
@@ -44,7 +44,7 @@ The key design choice is orchestration scope: **capsules do not become globally 
 ## Current constraints (from today's architecture)
 
 - Containers run via containerd/runc.
-- MicroVMs run via Firecracker and execute payload containers inside the guest via `capsule-guest`.
+- MicroVMs run on the in-process Go KVM engine and execute payload containers inside the guest via `capsule-guest`.
 - Volumes are ext4 on LVM thin LVs and are single-mounter at runtime.
 - Cross-capsule networking/policy is still proposal-stage (`fabric.md`), so migration control traffic must assume explicit routable endpoints.
 
@@ -117,7 +117,7 @@ Tradeoff: this migrates application/container state, not every detail of VM kern
 
 ### Mode B (optimized fast path): runtime snapshot/restore
 
-When source and destination share a compatible backend (e.g., Firecracker) and feature set, use VMM snapshot/restore for lower downtime.
+When the VMM provides a snapshot/restore API (future work for the in-process engine) and source/destination share a compatible backend and feature set, use VMM snapshot/restore for lower downtime.
 
 Flow:
 
@@ -224,7 +224,7 @@ If checks fail, CLI reports a concrete unsupported reason before any freeze.
 
 ### Phase 3: MicroVM fast path (backend snapshot)
 
-- Add Firecracker snapshot/restore migration mode with capability gate.
+- Add VMM snapshot/restore migration mode with capability gate once the engine exposes it.
 - Keep guest-CRIU path as fallback.
 
 ### Phase 4: UX and policy integration

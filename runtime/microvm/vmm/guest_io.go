@@ -1,6 +1,6 @@
-//go:build linux
+//go:build linux && amd64
 
-package firecracker
+package vmm
 
 import (
 	"context"
@@ -59,10 +59,9 @@ func (r *guestLogsReader) Close() error {
 }
 
 // SerialLogs streams the VM's serial console log file. The file is
-// populated by Firecracker (stdout+stderr) with tee'd kernel boot
-// messages, capsule-guest output, and Firecracker's own logs. This is the
-// diagnostic path for VMs that fail to boot or that can't be reached
-// via the guest agent.
+// populated by the VMM's emulated 16550 COM1 sink with tee'd kernel boot
+// messages and capsule-guest console output. This is the diagnostic path
+// for VMs that fail to boot or that can't be reached via the guest agent.
 func (d *Driver) SerialLogs(ctx context.Context, name string, follow bool) (io.ReadCloser, error) {
 	path := filepath.Join(stateDir, name, "vm-serial.log")
 	f, err := os.Open(path)

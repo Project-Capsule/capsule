@@ -50,6 +50,14 @@ func (r *Reconciler) Kick() {
 
 // Run drives the reconciliation loop until ctx is cancelled.
 func (r *Reconciler) Run(ctx context.Context) {
+	// Observed status persisted in SQLite is stale across a capsuled
+	// restart: in-process microVMs died with the old capsuled process and
+	// containers were torn down with the capsule, while the workload rows
+	// still say Running. Reset desired-running rows to Pending before the
+	// first reconcile pass so `workload get` cannot report Running for a VM
+	// that is still booting (the first EnsureRunning can take ~25s).
+	r.markPendingOnStartup(ctx)
+
 	t := time.NewTicker(r.cfg.Interval)
 	defer t.Stop()
 
@@ -64,6 +72,25 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-r.wake:
 			r.Tick(ctx)
 		}
+	}
+}
+
+// markPendingOnStartup resets persisted observed status for workloads that
+// should be running. Called once when the reconciler loop starts, before the
+// gRPC server begins serving.
+func (r *Reconciler) markPendingOnStartup(ctx context.Context) {
+	ws, err := r.cfg.Service.List(ctx)
+	if err != nil {
+		slog.Error("reconciler: list workloads on startup", "err", err)
+		return
+	}
+	for _, w := range ws {
+		switch w.GetDesiredState() {
+		case capsulev1.DesiredState_DESIRED_STATE_STOPPED,
+			capsulev1.DesiredState_DESIRED_STATE_DELETING:
+			continue
+		}
+		r.writeStatus(ctx, w.GetName(), capsulev1.WorkloadPhase_WORKLOAD_PHASE_PENDING, "reconciling after startup")
 	}
 }
 

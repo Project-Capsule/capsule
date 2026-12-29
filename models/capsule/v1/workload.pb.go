@@ -237,53 +237,50 @@ func (NetworkMode) EnumDescriptor() ([]byte, []int) {
 	return file_capsule_v1_workload_proto_rawDescGZIP(), []int{3}
 }
 
-type MicroVMBackend int32
+type VMMBackend int32
 
 const (
-	MicroVMBackend_MICRO_VM_BACKEND_UNSPECIFIED MicroVMBackend = 0
-	MicroVMBackend_MICRO_VM_BACKEND_FIRECRACKER MicroVMBackend = 1
-	// SMOLVM is reserved for a future backend driver.
-	MicroVMBackend_MICRO_VM_BACKEND_SMOLVM MicroVMBackend = 2
+	VMMBackend_VMM_BACKEND_UNSPECIFIED VMMBackend = 0
+	// Built-in in-process pure-Go KVM engine.
+	VMMBackend_VMM_BACKEND_IN_PROCESS VMMBackend = 1
 )
 
-// Enum value maps for MicroVMBackend.
+// Enum value maps for VMMBackend.
 var (
-	MicroVMBackend_name = map[int32]string{
-		0: "MICRO_VM_BACKEND_UNSPECIFIED",
-		1: "MICRO_VM_BACKEND_FIRECRACKER",
-		2: "MICRO_VM_BACKEND_SMOLVM",
+	VMMBackend_name = map[int32]string{
+		0: "VMM_BACKEND_UNSPECIFIED",
+		1: "VMM_BACKEND_IN_PROCESS",
 	}
-	MicroVMBackend_value = map[string]int32{
-		"MICRO_VM_BACKEND_UNSPECIFIED": 0,
-		"MICRO_VM_BACKEND_FIRECRACKER": 1,
-		"MICRO_VM_BACKEND_SMOLVM":      2,
+	VMMBackend_value = map[string]int32{
+		"VMM_BACKEND_UNSPECIFIED": 0,
+		"VMM_BACKEND_IN_PROCESS":  1,
 	}
 )
 
-func (x MicroVMBackend) Enum() *MicroVMBackend {
-	p := new(MicroVMBackend)
+func (x VMMBackend) Enum() *VMMBackend {
+	p := new(VMMBackend)
 	*p = x
 	return p
 }
 
-func (x MicroVMBackend) String() string {
+func (x VMMBackend) String() string {
 	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
 }
 
-func (MicroVMBackend) Descriptor() protoreflect.EnumDescriptor {
+func (VMMBackend) Descriptor() protoreflect.EnumDescriptor {
 	return file_capsule_v1_workload_proto_enumTypes[4].Descriptor()
 }
 
-func (MicroVMBackend) Type() protoreflect.EnumType {
+func (VMMBackend) Type() protoreflect.EnumType {
 	return &file_capsule_v1_workload_proto_enumTypes[4]
 }
 
-func (x MicroVMBackend) Number() protoreflect.EnumNumber {
+func (x VMMBackend) Number() protoreflect.EnumNumber {
 	return protoreflect.EnumNumber(x)
 }
 
-// Deprecated: Use MicroVMBackend.Descriptor instead.
-func (MicroVMBackend) EnumDescriptor() ([]byte, []int) {
+// Deprecated: Use VMMBackend.Descriptor instead.
+func (VMMBackend) EnumDescriptor() ([]byte, []int) {
 	return file_capsule_v1_workload_proto_rawDescGZIP(), []int{4}
 }
 
@@ -440,7 +437,7 @@ type ContainerSpec struct {
 	// Equivalent to docker run --privileged.
 	Privileged bool `protobuf:"varint,8,opt,name=privileged,proto3" json:"privileged,omitempty"`
 	// Share the host PID namespace — process list inside the container
-	// sees capsuled, containerd, runc, firecracker, etc.
+	// sees capsuled, containerd, runc, etc.
 	HostPid bool `protobuf:"varint,9,opt,name=host_pid,json=hostPid,proto3" json:"host_pid,omitempty"`
 	// Share the host mount namespace. Bind-mounts done inside the container
 	// become visible to the host (and vice versa). Use sparingly.
@@ -635,12 +632,14 @@ func (x *PortMapping) GetProtocol() string {
 
 type MicroVMSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// ---- Image-mode (smolvm-style): easy path ---------------------------
+	// ---- Image-mode (easy path) -----------------------------------------
 	// OCI image reference (same shape as ContainerSpec.image). When set,
-	// capsule pulls the image, builds an ext4 rootfs from its layers, injects
-	// capsuled's guest-init as /sbin/init, and boots a Firecracker microVM
-	// using the capsule's bundled shared kernel (/usr/share/capsule/vmlinux).
-	// Mutually exclusive with kernel_path/rootfs_path.
+	// capsule pulls the image, flattens its layers into a directory exported
+	// to the guest over virtio-9p (with an ext4 payload block device fallback
+	// for kernels without 9p), injects capsuled's guest-init as /sbin/init,
+	// and boots an in-process KVM microVM using the capsule's bundled shared
+	// kernel (/usr/share/capsule/vmlinux). Mutually exclusive with
+	// kernel_path/rootfs_path.
 	Image string `protobuf:"bytes,8,opt,name=image,proto3" json:"image,omitempty"`
 	// Override the entrypoint declared in the image (like docker --entrypoint).
 	Command []string `protobuf:"bytes,9,rep,name=command,proto3" json:"command,omitempty"`
@@ -664,13 +663,18 @@ type MicroVMSpec struct {
 	Mounts []*VolumeMount `protobuf:"bytes,5,rep,name=mounts,proto3" json:"mounts,omitempty"`
 	// Extra kernel cmdline args appended to Capsule's defaults.
 	KernelCmdlineExtra string `protobuf:"bytes,6,opt,name=kernel_cmdline_extra,json=kernelCmdlineExtra,proto3" json:"kernel_cmdline_extra,omitempty"`
-	// Backend to run the VM in. UNSPECIFIED defaults to FIRECRACKER.
-	Backend MicroVMBackend `protobuf:"varint,7,opt,name=backend,proto3,enum=capsule.v1.MicroVMBackend" json:"backend,omitempty"`
+	// Backend to run the VM in. UNSPECIFIED (and IN_PROCESS) both select the
+	// built-in in-process VMM engine.
+	Backend VMMBackend `protobuf:"varint,7,opt,name=backend,proto3,enum=capsule.v1.VMMBackend" json:"backend,omitempty"`
 	// Port mappings. Each entry DNATs <host_port> on the capsule to
 	// <container_port> on this VM's internal IP (br0 side).
-	Ports         []*PortMapping `protobuf:"bytes,12,rep,name=ports,proto3" json:"ports,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ports []*PortMapping `protobuf:"bytes,12,rep,name=ports,proto3" json:"ports,omitempty"`
+	// Root filesystem transport for image-mode microVMs. Empty uses the
+	// adapter default (CAPSULE_VM_ROOTFS_TRANSPORT or the built-in default).
+	// "legacy" keeps the old shared-rootfs + payload.ext4 + runc path.
+	RootfsTransport string `protobuf:"bytes,13,opt,name=rootfs_transport,json=rootfsTransport,proto3" json:"rootfs_transport,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *MicroVMSpec) Reset() {
@@ -773,11 +777,11 @@ func (x *MicroVMSpec) GetKernelCmdlineExtra() string {
 	return ""
 }
 
-func (x *MicroVMSpec) GetBackend() MicroVMBackend {
+func (x *MicroVMSpec) GetBackend() VMMBackend {
 	if x != nil {
 		return x.Backend
 	}
-	return MicroVMBackend_MICRO_VM_BACKEND_UNSPECIFIED
+	return VMMBackend_VMM_BACKEND_UNSPECIFIED
 }
 
 func (x *MicroVMSpec) GetPorts() []*PortMapping {
@@ -785,6 +789,13 @@ func (x *MicroVMSpec) GetPorts() []*PortMapping {
 		return x.Ports
 	}
 	return nil
+}
+
+func (x *MicroVMSpec) GetRootfsTransport() string {
+	if x != nil {
+		return x.RootfsTransport
+	}
+	return ""
 }
 
 type VolumeMount struct {
@@ -1209,7 +1220,7 @@ type WorkloadLogsRequest struct {
 	TailLines int32 `protobuf:"varint,3,opt,name=tail_lines,json=tailLines,proto3" json:"tail_lines,omitempty"`
 	// source selects which log to stream. PAYLOAD is the application's
 	// combined stdout+stderr (default). SERIAL is the VM's serial console
-	// output — kernel boot, capsule-guest, Firecracker. Only valid for MicroVM
+	// output — kernel boot and capsule-guest console. Only valid for MicroVM
 	// workloads.
 	Source        LogSource `protobuf:"varint,4,opt,name=source,proto3,enum=capsule.v1.LogSource" json:"source,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -2249,7 +2260,7 @@ const file_capsule_v1_workload_proto_rawDesc = "" +
 	"\vPortMapping\x12%\n" +
 	"\x0econtainer_port\x18\x01 \x01(\rR\rcontainerPort\x12\x1b\n" +
 	"\thost_port\x18\x02 \x01(\rR\bhostPort\x12\x1a\n" +
-	"\bprotocol\x18\x03 \x01(\tR\bprotocol\"\xfc\x03\n" +
+	"\bprotocol\x18\x03 \x01(\tR\bprotocol\"\xa3\x04\n" +
 	"\vMicroVMSpec\x12\x14\n" +
 	"\x05image\x18\b \x01(\tR\x05image\x12\x18\n" +
 	"\acommand\x18\t \x03(\tR\acommand\x12\x12\n" +
@@ -2264,9 +2275,10 @@ const file_capsule_v1_workload_proto_rawDesc = "" +
 	"\n" +
 	"memory_mib\x18\x04 \x01(\rR\tmemoryMib\x12/\n" +
 	"\x06mounts\x18\x05 \x03(\v2\x17.capsule.v1.VolumeMountR\x06mounts\x120\n" +
-	"\x14kernel_cmdline_extra\x18\x06 \x01(\tR\x12kernelCmdlineExtra\x124\n" +
-	"\abackend\x18\a \x01(\x0e2\x1a.capsule.v1.MicroVMBackendR\abackend\x12-\n" +
-	"\x05ports\x18\f \x03(\v2\x17.capsule.v1.PortMappingR\x05ports\x1a6\n" +
+	"\x14kernel_cmdline_extra\x18\x06 \x01(\tR\x12kernelCmdlineExtra\x120\n" +
+	"\abackend\x18\a \x01(\x0e2\x16.capsule.v1.VMMBackendR\abackend\x12-\n" +
+	"\x05ports\x18\f \x03(\v2\x17.capsule.v1.PortMappingR\x05ports\x12)\n" +
+	"\x10rootfs_transport\x18\r \x01(\tR\x0frootfsTransport\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +
@@ -2364,11 +2376,11 @@ const file_capsule_v1_workload_proto_rawDesc = "" +
 	"\vNetworkMode\x12\x1c\n" +
 	"\x18NETWORK_MODE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11NETWORK_MODE_HOST\x10\x01\x12\x17\n" +
-	"\x13NETWORK_MODE_BRIDGE\x10\x02*q\n" +
-	"\x0eMicroVMBackend\x12 \n" +
-	"\x1cMICRO_VM_BACKEND_UNSPECIFIED\x10\x00\x12 \n" +
-	"\x1cMICRO_VM_BACKEND_FIRECRACKER\x10\x01\x12\x1b\n" +
-	"\x17MICRO_VM_BACKEND_SMOLVM\x10\x02*V\n" +
+	"\x13NETWORK_MODE_BRIDGE\x10\x02*K\n" +
+	"\n" +
+	"VMMBackend\x12\x1b\n" +
+	"\x17VMM_BACKEND_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16VMM_BACKEND_IN_PROCESS\x10\x01\"\x04\b\x02\x10\x02*V\n" +
 	"\tLogSource\x12\x1a\n" +
 	"\x16LOG_SOURCE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12LOG_SOURCE_PAYLOAD\x10\x01\x12\x15\n" +
@@ -2408,7 +2420,7 @@ var file_capsule_v1_workload_proto_goTypes = []any{
 	(WorkloadKind)(0),                 // 1: capsule.v1.WorkloadKind
 	(WorkloadPhase)(0),                // 2: capsule.v1.WorkloadPhase
 	(NetworkMode)(0),                  // 3: capsule.v1.NetworkMode
-	(MicroVMBackend)(0),               // 4: capsule.v1.MicroVMBackend
+	(VMMBackend)(0),                   // 4: capsule.v1.VMMBackend
 	(LogSource)(0),                    // 5: capsule.v1.LogSource
 	(*Workload)(nil),                  // 6: capsule.v1.Workload
 	(*ContainerSpec)(nil),             // 7: capsule.v1.ContainerSpec
@@ -2457,7 +2469,7 @@ var file_capsule_v1_workload_proto_depIdxs = []int32{
 	8,  // 8: capsule.v1.ContainerSpec.ports:type_name -> capsule.v1.PortMapping
 	38, // 9: capsule.v1.MicroVMSpec.env:type_name -> capsule.v1.MicroVMSpec.EnvEntry
 	10, // 10: capsule.v1.MicroVMSpec.mounts:type_name -> capsule.v1.VolumeMount
-	4,  // 11: capsule.v1.MicroVMSpec.backend:type_name -> capsule.v1.MicroVMBackend
+	4,  // 11: capsule.v1.MicroVMSpec.backend:type_name -> capsule.v1.VMMBackend
 	8,  // 12: capsule.v1.MicroVMSpec.ports:type_name -> capsule.v1.PortMapping
 	2,  // 13: capsule.v1.WorkloadStatus.phase:type_name -> capsule.v1.WorkloadPhase
 	6,  // 14: capsule.v1.WorkloadApplyRequest.workload:type_name -> capsule.v1.Workload

@@ -115,7 +115,7 @@ message ContainerSpec {
   // Equivalent to docker run --privileged.
   bool privileged = 8;
   // Share the host PID namespace — process list inside the container
-  // sees capsuled, containerd, runc, firecracker, etc.
+  // sees capsuled, containerd, runc, etc.
   bool host_pid = 9;
   // Share the host mount namespace. Bind-mounts done inside the container
   // become visible to the host (and vice versa). Use sparingly.
@@ -150,12 +150,14 @@ message PortMapping {
 }
 
 message MicroVMSpec {
-  // ---- Image-mode (smolvm-style): easy path ---------------------------
+  // ---- Image-mode (easy path) -----------------------------------------
   // OCI image reference (same shape as ContainerSpec.image). When set,
-  // capsule pulls the image, builds an ext4 rootfs from its layers, injects
-  // capsuled's guest-init as /sbin/init, and boots a Firecracker microVM
-  // using the capsule's bundled shared kernel (/usr/share/capsule/vmlinux).
-  // Mutually exclusive with kernel_path/rootfs_path.
+  // capsule pulls the image, flattens its layers into a directory exported
+  // to the guest over virtio-9p (with an ext4 payload block device fallback
+  // for kernels without 9p), injects capsuled's guest-init as /sbin/init,
+  // and boots an in-process KVM microVM using the capsule's bundled shared
+  // kernel (/usr/share/capsule/vmlinux). Mutually exclusive with
+  // kernel_path/rootfs_path.
   string image = 8;
   // Override the entrypoint declared in the image (like docker --entrypoint).
   repeated string command = 9;
@@ -181,19 +183,25 @@ message MicroVMSpec {
   repeated VolumeMount mounts = 5;
   // Extra kernel cmdline args appended to Capsule's defaults.
   string kernel_cmdline_extra = 6;
-  // Backend to run the VM in. UNSPECIFIED defaults to FIRECRACKER.
-  MicroVMBackend backend = 7;
+  // Backend to run the VM in. UNSPECIFIED (and IN_PROCESS) both select the
+  // built-in in-process VMM engine.
+  VMMBackend backend = 7;
 
   // Port mappings. Each entry DNATs <host_port> on the capsule to
   // <container_port> on this VM's internal IP (br0 side).
   repeated PortMapping ports = 12;
+
+  // Root filesystem transport for image-mode microVMs. Empty uses the
+  // adapter default (CAPSULE_VM_ROOTFS_TRANSPORT or the built-in default).
+  // "legacy" keeps the old shared-rootfs + payload.ext4 + runc path.
+  string rootfs_transport = 13;
 }
 
-enum MicroVMBackend {
-  MICRO_VM_BACKEND_UNSPECIFIED = 0;
-  MICRO_VM_BACKEND_FIRECRACKER = 1;
-  // SMOLVM is reserved for a future backend driver.
-  MICRO_VM_BACKEND_SMOLVM = 2;
+enum VMMBackend {
+  VMM_BACKEND_UNSPECIFIED = 0;
+  // Built-in in-process pure-Go KVM engine.
+  VMM_BACKEND_IN_PROCESS = 1;
+  reserved 2; // reserved for a future alternate backend
 }
 
 message VolumeMount {
@@ -240,7 +248,7 @@ message WorkloadLogsRequest {
   int32 tail_lines = 3;
   // source selects which log to stream. PAYLOAD is the application's
   // combined stdout+stderr (default). SERIAL is the VM's serial console
-  // output — kernel boot, capsule-guest, Firecracker. Only valid for MicroVM
+  // output — kernel boot and capsule-guest console. Only valid for MicroVM
   // workloads.
   LogSource source = 4;
 }

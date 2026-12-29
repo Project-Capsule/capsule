@@ -1,6 +1,6 @@
-//go:build linux
+//go:build linux && amd64
 
-package firecracker
+package vmm
 
 import (
 	"bufio"

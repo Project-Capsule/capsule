@@ -15,7 +15,7 @@ Dispatches on the manifest's `kind:` field. Idempotent — apply the same file t
 | `kind:`     | Goes to       | What it does                                              |
 |-------------|---------------|-----------------------------------------------------------|
 | `Container` | `WorkloadService.Apply` | Create or update a container workload.        |
-| `MicroVM`   | `WorkloadService.Apply` | Create or update a Firecracker microVM.       |
+| `MicroVM`   | `WorkloadService.Apply` | Create or update an in-process KVM microVM.   |
 | `Volume`    | `VolumeService` | Create the volume if missing; resize if smaller than requested (grow only). |
 
 ## Containers
@@ -102,6 +102,13 @@ Inside the container, `/usr/share/nginx/html` is the volume's contents. Survives
 
 Same spec shape under `microVm:` instead of `container:`.
 
+Image-mode microVMs boot the OCI image directory itself as the root
+filesystem (exported over virtio-fs or virtio-9p; the entrypoint runs as PID 1
+inside the VM, no runc). Pick the transport with `rootfsTransport: virtiofs`
+or `rootfsTransport: 9p`, or globally via `CAPSULE_VM_ROOTFS_TRANSPORT`.
+`rootfsTransport: legacy` keeps the old shared-rootfs + runc payload path.
+BYO `kernelPath`/`rootfsPath` manifests keep the original block-root path.
+
 ### Minimal microVM
 
 ```yaml
@@ -115,7 +122,7 @@ microVm:
   args: ["while :; do date; sleep 5; done"]
 ```
 
-The OCI image is flattened into a per-VM payload disk and run inside a Firecracker microVM under runc.
+The OCI image is flattened into a per-VM rootfs directory (exported over virtio-fs by default, or virtio-9p; chosen with `rootfsTransport`) and booted inside an in-process KVM microVM. The entrypoint runs as PID 1 directly; no runc is involved. Legacy mode (`rootfsTransport: legacy`) keeps the shared-rootfs + runc path.
 
 ### MicroVM with port mapping
 
@@ -178,7 +185,7 @@ If you forget to delete the first workload, the second `apply` will fail at atta
 capsulectl workload list                       # all workloads + status
 capsulectl workload get <name>                 # full spec + status
 capsulectl workload logs [-f] [-n N] <name>    # stdout/stderr
-capsulectl workload logs --serial <name>       # microVMs only — Firecracker serial console
+capsulectl workload logs --serial <name>       # microVMs only — VM serial console
 capsulectl workload exec [-t] <name> -- /bin/sh
 capsulectl cp <src> <dst>                      # copy files/dirs to/from a workload (scp-style)
 capsulectl workload restart <name>
@@ -191,7 +198,7 @@ capsulectl workload delete <name>              # stop + delete the row
 
 `cp` streams a tar archive over the same exec path, so it works uniformly for containers and microVMs. The workload image must include `/bin/sh`, `mkdir`, and `tar` (universal in busybox/alpine/debian-derived images; not in `scratch`). See [cli.md](cli.md#cp) for path semantics.
 
-`workload logs --serial` is microVM-only; it streams the Firecracker serial console (kernel boot + `capsule-guest` + early failures). Use it when the guest agent isn't reachable (e.g. the VM's kernel didn't come up).
+`workload logs --serial` is microVM-only; it streams the VM serial console (kernel boot + `capsule-guest` + early failures). Use it when the guest agent isn't reachable (e.g. the VM's kernel didn't come up).
 
 ## Images that aren't in a registry
 
@@ -254,7 +261,7 @@ container:                # required when kind: Container
       readOnly: <bool>
 
 microVm:                  # required when kind: MicroVM
-  image: <oci ref>        # OCI flow (preferred): flattened to a payload disk
+  image: <oci ref>        # OCI flow (preferred): flattened dir exported as the VM rootfs
   # OR provide kernelPath + rootfsPath for an externally-built kernel + rootfs.
   kernelPath: <path on capsule>
   rootfsPath: <path on capsule>
@@ -265,6 +272,7 @@ microVm:                  # required when kind: MicroVM
   memoryMib: <int>        # default 256
   ports: [...]            # same shape as container.ports
   mounts: [...]           # same shape as container.mounts
+  rootfsTransport: virtiofs | 9p | legacy   # image mode; default virtiofs (env override CAPSULE_VM_ROOTFS_TRANSPORT)
 ```
 
 ### Volume

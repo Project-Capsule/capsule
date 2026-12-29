@@ -6,6 +6,6 @@ microVm:
   memoryMib: 256
   # Override the image's default entrypoint (which is /bin/sh with no TTY)
   # with a simple loop that prints time so we can verify the VM is alive
-  # via the Firecracker serial console.
+  # via the VM serial console.
   command: ["/bin/sh", "-c"]
   args: ["while :; do date; sleep 5; done"]

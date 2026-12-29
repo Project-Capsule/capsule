@@ -1,17 +1,17 @@
-//go:build linux
+//go:build linux && amd64
 
-// Package firecracker is the Firecracker-backed VMDriver implementation.
-// One firecracker-vmm process per VM, launched by capsule and managed over
-// its Unix API socket via firecracker-go-sdk.
-package firecracker
+// Package vmm is the Capsule VMDriver adapter backed by the in-process pure
+// Go KVM engine in github.com/geekgonecrazy/capsule/vmm. One virtual machine
+// runs as goroutines inside capsuled — no hypervisor subprocess and no API
+// socket. A consequence of the in-process design is that running VMs do not
+// outlive capsuled: on capsuled restart the in-memory map is empty and the
+// reconciler recreates workloads from their desired specs (there is no
+// zombie-VM reconnection problem).
+package vmm
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -21,52 +21,30 @@ import (
 	"time"
 
 	"github.com/containerd/containerd"
-	fc "github.com/firecracker-microvm/firecracker-go-sdk"
-	fcmodels "github.com/firecracker-microvm/firecracker-go-sdk/client/models"
 	"google.golang.org/grpc"
 
 	"github.com/geekgonecrazy/capsule/boot"
 	capsulev1 "github.com/geekgonecrazy/capsule/models/capsule/v1"
 	"github.com/geekgonecrazy/capsule/runtime"
+	engine "github.com/geekgonecrazy/capsule/vmm"
 )
-
-// prefixedWriter prepends a prefix to each line so teed VM serial output
-// is distinguishable from capsuled's own slog stream on the capsule console.
-type prefixedWriter struct {
-	prefix string
-	w      io.Writer
-	mu     sync.Mutex
-	tail   []byte
-}
-
-func (p *prefixedWriter) Write(b []byte) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n := len(b)
-	buf := append(p.tail, b...)
-	for {
-		idx := bytes.IndexByte(buf, '\n')
-		if idx < 0 {
-			break
-		}
-		_, _ = p.w.Write([]byte(p.prefix))
-		_, _ = p.w.Write(buf[:idx+1])
-		buf = buf[idx+1:]
-	}
-	p.tail = append(p.tail[:0], buf...)
-	return n, nil
-}
 
 // Default per-VM knobs.
 const (
-	defaultVCPUs       = 1
-	defaultMemMiB      = 256
-	stateDir           = "/run/capsule/vms"
-	bridgeName         = "br0"
-	vmSubnetGateway    = "172.20.0.1"
-	vmSubnetMask       = "255.255.0.0"
-	vmThirdOctet       = 254 // 172.20.254.0/24 — isolates VM IPs from CNI's container pool
-	firecrackerBinPath = "/usr/bin/firecracker"
+	defaultVCPUs  = 1
+	defaultMemMiB = 256
+	stateDir      = "/run/capsule/vms"
+	// Payload staging lives on /perm, NOT on the /run tmpfs that holds
+	// stateDir. Flattening an image needs the unpacked payload dir and (for
+	// kernels without 9p) the packed payload.ext4 present at the same time —
+	// roughly 2.2x the image size — and /run is a tmpfs sized at half of
+	// RAM. A 1.8 GiB dev image peaks near 4 GiB and dies with ENOSPC on a
+	// 3.8 GiB tmpfs; anything that did fit would then pin its whole ext4 in
+	// RAM for the VM's lifetime. On /perm the artifacts are file-backed and
+	// merely page cached, so VM image size is bounded by disk rather than
+	// RAM. Logs and the spec hash stay under stateDir — they are small and
+	// genuinely want tmpfs semantics (cleared on reboot).
+	payloadStateDir = "/perm/capsule/vms"
 )
 
 // Default kernel cmdline. The VM's kernel must have virtio_blk + virtio_net
@@ -76,13 +54,17 @@ const (
 // kernel_cmdline_extra.
 const defaultKernelCmdline = "ro root=/dev/vda console=ttyS0 reboot=k panic=1 pci=off nomodule"
 
-// guestReadyTimeout is how long we wait after firecracker start for
-// capsule-guest's vsock listener to come up. The 6.1 kernel + capsule-guest
-// boot takes ~10s on a quiet KVM host and longer on contended cloud
-// VMs; 60s is generous but still bounded.
+// rootfsKernelCmdline is used for image-rootfs mode (boot from initramfs;
+// capsule-guest mounts the shared OCI image directory as the rootfs).
+const rootfsKernelCmdline = "console=ttyS0 reboot=k panic=1 pci=off nomodule"
+
+// guestReadyTimeout is how long we wait after VM start for capsule-guest's
+// vsock listener to come up. The 6.1 kernel + capsule-guest boot takes ~10s
+// on a quiet KVM host and longer on contended cloud VMs; 60s is generous but
+// still bounded.
 const guestReadyTimeout = 60 * time.Second
 
-// Driver implements runtime.VMDriver for Firecracker.
+// Driver implements runtime.VMDriver using the in-process KVM engine.
 type Driver struct {
 	mu   sync.Mutex
 	vms  map[string]*vmState
@@ -90,11 +72,11 @@ type Driver struct {
 }
 
 type vmState struct {
-	machine   *fc.Machine
-	cancel    context.CancelFunc
-	tap       string
-	ip        string
-	guestConn *grpc.ClientConn // host→guest gRPC over Firecracker vsock UDS
+	machine    *engine.Machine
+	tap        string
+	ip         string
+	guestConn  *grpc.ClientConn // host→guest gRPC over in-process virtio-vsock
+	serialFile *os.File
 }
 
 // New returns a fresh Driver with no VMs tracked.
@@ -119,7 +101,7 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 	}
 
 	d.mu.Lock()
-	_, alreadyTracked := d.vms[name]
+	existing, alreadyTracked := d.vms[name]
 	d.mu.Unlock()
 	if alreadyTracked {
 		// Compare the on-disk spec hash to the desired one. If the operator
@@ -129,11 +111,19 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		// Empty runningHash means "started by a pre-spec-hash build" —
 		// don't churn it; operator can `workload restart` to force.
 		runningHash := readSpecHash(filepath.Join(stateDir, name))
-		if runningHash == "" || runningHash == desiredHash {
-			// TODO: real liveness check via Firecracker API.
+		alive := existing.machine != nil && existing.machine.Running()
+		if alive && (runningHash == "" || runningHash == desiredHash) {
 			return nil
 		}
-		slog.Info("microvm spec changed — recreating", "workload", name, "old_hash", runningHash, "new_hash", desiredHash)
+		if alive {
+			slog.Info("microvm spec changed — recreating", "workload", name, "old_hash", runningHash, "new_hash", desiredHash)
+		} else {
+			errMsg := ""
+			if existing.machine != nil && existing.machine.Err() != nil {
+				errMsg = existing.machine.Err().Error()
+			}
+			slog.Warn("microvm exited — recreating", "workload", name, "reason", errMsg)
+		}
 		if err := d.Remove(parentCtx, name); err != nil {
 			return fmt.Errorf("remove stale vm %q: %w", name, err)
 		}
@@ -147,29 +137,48 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 
 	// Resolve which kernel + rootfs to boot from.
 	//
-	// Image mode (smolvm-style, default): boot the shared capsule VM rootfs
-	// (contains capsule-guest as PID 1) and attach the user's OCI image as a
-	// second block device (/dev/vdb). capsule-guest mounts vdb and execs the
-	// payload after the host calls StartPayload over vsock.
+	// Image mode (default): boot the shared capsule VM rootfs (contains
+	// capsule-guest as PID 1) and expose the user's OCI image to the guest.
+	// capsule-guest tries to mount the flattened image directory over
+	// virtio-9p (tag capsule-payload) at /oci first; if the kernel lacks 9p
+	// (or the tag is absent) it falls back to the ext4 payload disk attached
+	// as /dev/vdb. After the host calls StartPayload over vsock the payload
+	// is exec'd under runc.
 	//
 	// BYO-kernel mode: operator supplies kernel + a single root ext4;
 	// this is escape-hatch territory, the guest won't have capsule-guest and
 	// we don't talk to it over vsock.
 	kernelPath := spec.GetKernelPath()
 	rootfsPath := spec.GetRootfsPath()
-	var payloadDisk string
+	var payloadDisk, payloadDir string
 	var payload *OCIPayload
 	imageMode := spec.GetImage() != ""
+	rootfsTransport := ""
+	newRootfs := false
 	if imageMode {
+		var terr error
+		rootfsTransport, terr = resolveRootfsTransport(spec)
+		if terr != nil {
+			return terr
+		}
+		newRootfs = rootfsTransport != "legacy"
 		if kernelPath == "" {
 			kernelPath = SharedKernel
 		}
-		rootfsPath = SharedRootfs
-		pd, pl, err := d.preparePayloadDisk(parentCtx, w, vmDir)
+		if !newRootfs {
+			rootfsPath = SharedRootfs
+		}
+		// Payload goes to /perm, not vmDir — see payloadStateDir.
+		payloadHome := filepath.Join(payloadStateDir, name)
+		if err := os.MkdirAll(payloadHome, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", payloadHome, err)
+		}
+		pd, pdir, pl, err := d.preparePayload(parentCtx, w, payloadHome, kernelPath, newRootfs)
 		if err != nil {
-			return fmt.Errorf("prepare payload disk: %w", err)
+			return fmt.Errorf("prepare payload: %w", err)
 		}
 		payloadDisk = pd
+		payloadDir = pdir
 		payload = pl
 	}
 
@@ -180,12 +189,16 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		return fmt.Errorf("tap setup %s: %w", tap, err)
 	}
 
-	cmdline := defaultKernelCmdline + " " + kernelIPArg(guestIP)
+	cmdline := defaultKernelCmdline
+	if newRootfs {
+		cmdline = rootfsKernelCmdline + " capsule.rootfs=" + rootfsTransport
+	}
+	cmdline += " " + kernelIPArg(guestIP)
 	if extra := strings.TrimSpace(spec.GetKernelCmdlineExtra()); extra != "" {
 		cmdline += " " + extra
 	}
 
-	vcpus := int64(spec.GetVcpus())
+	vcpus := int(spec.GetVcpus())
 	if vcpus <= 0 {
 		vcpus = defaultVCPUs
 	}
@@ -194,130 +207,142 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		mem = defaultMemMiB
 	}
 
-	socket := filepath.Join(vmDir, "api.sock")
-	logFile := filepath.Join(vmDir, "combined.log")
-	vsockUDS := filepath.Join(vmDir, "vsock.uds")
-
-	// Firecracker doesn't unlink its vsock UDS on exit, so a crashed prior
-	// attempt leaves the file behind and the next Start fails with
-	// EADDRINUSE when re-binding. Same for api.sock. Best-effort pre-clean.
-	_ = os.Remove(vsockUDS)
-	_ = os.Remove(socket)
-
-	drives := []fcmodels.Drive{{
-		DriveID:      fc.String("rootfs"),
-		PathOnHost:   fc.String(rootfsPath),
-		IsRootDevice: fc.Bool(true),
-		// Shared rootfs is attached read-only so the same image backs every
-		// running VM. capsule-guest's writable state lives on tmpfs.
-		IsReadOnly: fc.Bool(imageMode),
-	}}
+	// Drives in virtio-mmio attach order. Legacy/BYO mode: vda is the shared
+	// rootfs, vdb the ext4 payload when used, user volumes follow. Image-rootfs
+	// mode has no rootfs/payload block devices, so user volumes begin at vda.
+	var drives []engine.BlockDevice
+	if !newRootfs {
+		drives = append(drives, engine.BlockDevice{
+			Path: rootfsPath,
+			// Shared rootfs is attached read-only so the same image backs
+			// every running VM. capsule-guest's writable state lives on tmpfs.
+			ReadOnly: imageMode,
+		})
+	}
 	if payloadDisk != "" {
-		drives = append(drives, fcmodels.Drive{
-			DriveID:      fc.String("payload"),
-			PathOnHost:   fc.String(payloadDisk),
-			IsRootDevice: fc.Bool(false),
-			IsReadOnly:   fc.Bool(false),
+		drives = append(drives, engine.BlockDevice{
+			Path:     payloadDisk,
+			ReadOnly: false,
 		})
 	}
 
-	// Attach declared volumes as additional block devices (/dev/vdc onward).
-	// Firecracker orders virtio-blk devices by their attach order, so we
-	// track the device letter we'll hand to capsule-guest for each one.
-	guestMounts, err := d.prepareVolumeDrives(spec.GetMounts(), &drives)
+	// Attach declared volumes as additional block devices. The engine orders
+	// virtio-blk devices by attach order, so we track the device letter
+	// handed to capsule-guest for each one.
+	firstVolumeLetter := byte('a') + byte(len(drives))
+	guestMounts, err := d.prepareVolumeDrives(spec.GetMounts(), &drives, firstVolumeLetter)
 	if err != nil {
+		_ = teardownTAP(tap)
 		return fmt.Errorf("prepare volumes: %w", err)
 	}
 
-	cfg := fc.Config{
-		SocketPath:      socket,
-		LogPath:         logFile,
-		KernelImagePath: kernelPath,
-		KernelArgs:      cmdline,
-		Drives:          drives,
-		NetworkInterfaces: []fc.NetworkInterface{{
-			StaticConfiguration: &fc.StaticNetworkConfiguration{
-				HostDevName: tap,
-				MacAddress:  macForName(name),
-			},
-		}},
-		VsockDevices: []fc.VsockDevice{{
-			ID:   "agent",
-			Path: vsockUDS,
-			CID:  3, // guest CID; 0/1/2 are reserved.
-		}},
-		MachineCfg: fcmodels.MachineConfiguration{
-			VcpuCount:  fc.Int64(vcpus),
-			MemSizeMib: fc.Int64(mem),
-			Smt:        fc.Bool(false),
-		},
+	var shares []engine.Share
+	if newRootfs {
+		sh := engine.Share{Tag: RootfsShareTag, Path: payloadDir}
+		if rootfsTransport == "virtiofs" {
+			sh.Transport = engine.ShareVirtioFS
+		}
+		shares = append(shares, sh)
+	} else if imageMode && payloadDir != "" {
+		shares = append(shares, engine.Share{Tag: PayloadShareTag, Path: payloadDir})
 	}
 
-	vmCtx, cancel := context.WithCancel(context.Background())
-
-	// Capture the VM's serial console to a file in the VM state dir AND
-	// tee to capsuled's stderr so it surfaces on the capsule console (useful
-	// when the capsule is itself under a hypervisor for dev). Firecracker
-	// forwards the guest ttyS0 to its own stdout.
+	// Capture the VM's serial console to a file in the VM state dir. Do not
+	// mirror it to capsuled's stderr: capsuled's stderr is the capsule's
+	// serial console, where each guest console write blocks in the kernel's
+	// 8250 driver (roughly 1 ms/char for 100-char lines under nested KVM).
+	// With a 250-line kernel boot that stretches a ~2s VM boot past 20s and
+	// risks the 60s guest-ready timeout. `workload logs --serial` reads this
+	// file on demand.
 	serialFile := filepath.Join(vmDir, "vm-serial.log")
 	serialW, err := os.OpenFile(serialFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		cancel()
+		_ = teardownTAP(tap)
 		return fmt.Errorf("open serial log %s: %w", serialFile, err)
 	}
-	tee := io.MultiWriter(serialW, &prefixedWriter{prefix: "[vm " + name + "] ", w: os.Stderr})
 
-	cmd := fc.VMCommandBuilder{}.
-		WithBin(firecrackerBinPath).
-		WithSocketPath(socket).
-		WithStdout(tee).
-		WithStderr(tee).
-		Build(vmCtx)
+	initrdPath := ""
+	if newRootfs {
+		initrdPath = filepath.Join(vmDir, "initramfs.cpio.gz")
+		if err := writeInitramfsFile(GuestInitBinary, initrdPath); err != nil {
+			_ = serialW.Close()
+			_ = teardownTAP(tap)
+			return fmt.Errorf("build initramfs: %w", err)
+		}
+	}
+	cfg := engine.Config{
+		VCPUs:         vcpus,
+		MemoryMiB:     uint64(mem),
+		KernelPath:    kernelPath,
+		Cmdline:       cmdline,
+		InitrdPath:    initrdPath,
+		BlockDevices:  drives,
+		TapName:       tap,
+		MAC:           macForName(name),
+		VsockGuestCID: 3, // guest CID; 0/1/2 are reserved.
+		Shares:        shares,
+		Serial:        serialW,
+	}
 
-	m, err := fc.NewMachine(vmCtx, cfg, fc.WithProcessRunner(cmd))
+	machine, err := engine.New(cfg)
 	if err != nil {
-		cancel()
+		_ = serialW.Close()
 		_ = teardownTAP(tap)
 		return fmt.Errorf("new machine %q: %w", name, err)
 	}
-	if err := m.Start(vmCtx); err != nil {
-		cancel()
+	if err := machine.Start(); err != nil {
+		_ = serialW.Close()
 		_ = teardownTAP(tap)
 		return fmt.Errorf("start machine %q: %w", name, err)
 	}
 
+	cleanupStartFailure := func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = machine.Shutdown(shutCtx)
+		shutCancel()
+		_ = serialW.Close()
+		_ = teardownTAP(tap)
+	}
+
 	var guestConn *grpc.ClientConn
 	if imageMode {
-		// Dial capsule-guest over the Firecracker vsock UDS. Retry until ready.
+		// Dial capsule-guest over the in-process virtio-vsock transport.
+		// Retry until ready.
 		readyCtx, readyCancel := context.WithTimeout(parentCtx, guestReadyTimeout)
-		conn, err := waitForGuestReady(readyCtx, vsockUDS, guestReadyTimeout)
+		conn, err := waitForGuestReady(readyCtx, machine, guestReadyTimeout)
 		readyCancel()
 		if err != nil {
-			_ = m.Shutdown(context.Background())
-			_ = m.StopVMM()
-			cancel()
-			_ = teardownTAP(tap)
-			return fmt.Errorf("guest agent on %s: %w", vsockUDS, err)
+			cleanupStartFailure()
+			return fmt.Errorf("guest agent on vsock: %w", err)
 		}
 		guestConn = conn
 
+		// When no payload block device is attached (9p-only payload path),
+		// pass a non-block-device path so a failed 9p mount cannot
+		// accidentally mount a user volume that shifted into /dev/vdb.
+		payloadDev := "/dev/vdb"
+		if payloadDisk == "" {
+			payloadDev = "/dev/null"
+		}
 		agent := capsulev1.NewGuestAgentClient(guestConn)
 		startCtx, startCancel := context.WithTimeout(parentCtx, 10*time.Second)
-		_, err = agent.StartPayload(startCtx, &capsulev1.StartPayloadRequest{
-			PayloadBlockDevice: "/dev/vdb",
+		req := &capsulev1.StartPayloadRequest{
+			PayloadBlockDevice: payloadDev,
 			Command:            payload.Command,
 			Env:                payload.Env,
 			WorkingDir:         payload.Cwd,
+			User:               payload.User,
 			Chroot:             true,
 			Mounts:             guestMounts,
-		})
+		}
+		if newRootfs {
+			req.PayloadBlockDevice = ""
+		}
+		_, err = agent.StartPayload(startCtx, req)
 		startCancel()
 		if err != nil {
 			_ = guestConn.Close()
-			_ = m.Shutdown(context.Background())
-			_ = m.StopVMM()
-			cancel()
-			_ = teardownTAP(tap)
+			cleanupStartFailure()
 			return fmt.Errorf("guest StartPayload: %w", err)
 		}
 	}
@@ -339,11 +364,11 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 
 	d.mu.Lock()
 	d.vms[name] = &vmState{
-		machine:   m,
-		cancel:    cancel,
-		tap:       tap,
-		ip:        guestIP,
-		guestConn: guestConn,
+		machine:    machine,
+		tap:        tap,
+		ip:         guestIP,
+		guestConn:  guestConn,
+		serialFile: serialW,
 	}
 	d.mu.Unlock()
 
@@ -354,6 +379,10 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		"vcpus", vcpus,
 		"memory_mib", mem,
 		"image_mode", imageMode,
+		"rootfs_transport", rootfsTransport,
+		"payload_share", len(shares) > 0,
+		"payload_disk", payloadDisk != "",
+		"initrd", initrdPath != "",
 		"ports", len(spec.GetPorts()),
 	)
 	return nil
@@ -374,30 +403,25 @@ func (d *Driver) Remove(_ context.Context, name string) error {
 	// iptables comment), even if the in-memory state is gone.
 	teardownPortMappings(name)
 
-	if ok && s.machine != nil {
+	if ok && s != nil {
 		// Ask the guest agent (if any) to stop the payload gracefully before
-		// we pull the VM out from under it. Best effort; ignore errors.
+		// we tear the VM down. Best effort; ignore errors.
 		if s.guestConn != nil {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 8*time.Second)
 			_, _ = capsulev1.NewGuestAgentClient(s.guestConn).Stop(stopCtx, &capsulev1.StopRequest{GraceSeconds: 5})
 			stopCancel()
 			_ = s.guestConn.Close()
 		}
-		shutdownCtx, cancel := context.WithCancel(context.Background())
-		_ = s.machine.Shutdown(shutdownCtx)
-		if err := s.machine.StopVMM(); err != nil {
-			slog.Warn("stop vmm", "workload", name, "err", err)
+		if s.machine != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := s.machine.Shutdown(shutdownCtx); err != nil {
+				slog.Warn("shutdown vmm", "workload", name, "err", err)
+				_ = s.machine.Stop()
+			}
+			cancel()
 		}
-		// Wait for firecracker to actually exit before teardownTAP.
-		// StopVMM sends SIGTERM and returns immediately; without Wait()
-		// the TAP is still open when we try to delete it, and the next
-		// Start sees "Resource busy" on fresh `ip tuntap add`.
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = s.machine.Wait(waitCtx)
-		waitCancel()
-		cancel()
-		if s.cancel != nil {
-			s.cancel()
+		if s.serialFile != nil {
+			_ = s.serialFile.Close()
 		}
 	}
 
@@ -411,19 +435,30 @@ func (d *Driver) Remove(_ context.Context, name string) error {
 
 	// Remove state dir.
 	_ = os.RemoveAll(filepath.Join(stateDir, name))
+	// And the payload staging dir. Unlike stateDir this is on /perm, so it
+	// outlives a reboot — without this every deleted VM would leak its
+	// payload.ext4 / flattened payload directory (image-sized) onto the
+	// disk permanently.
+	_ = os.RemoveAll(filepath.Join(payloadStateDir, name))
 	return nil
 }
 
 // Status returns the observed lifecycle state.
 func (d *Driver) Status(_ context.Context, name string) (runtime.Status, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, ok := d.vms[name]; !ok {
+	s, ok := d.vms[name]
+	d.mu.Unlock()
+	if !ok {
 		return runtime.Status{Phase: runtime.PhaseUnknown}, nil
 	}
-	// TODO: verify liveness against the Firecracker API instead of just
-	// assuming Running once we've called Start.
-	return runtime.Status{Phase: runtime.PhaseRunning}, nil
+	if s.machine != nil && s.machine.Running() {
+		return runtime.Status{Phase: runtime.PhaseRunning}, nil
+	}
+	msg := "microvm exited"
+	if s.machine != nil && s.machine.Err() != nil {
+		msg = s.machine.Err().Error()
+	}
+	return runtime.Status{Phase: runtime.PhaseFailed, Message: msg}, nil
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -458,41 +493,6 @@ func validateSpec(s *capsulev1.MicroVMSpec) error {
 	return nil
 }
 
-// tapName returns a <=15 char Linux interface name for a VM, derived
-// deterministically from the workload name so teardown works even after
-// capsuled restarts.
-func tapName(workload string) string {
-	sum := sha256.Sum256([]byte(workload))
-	return "kv-" + hex.EncodeToString(sum[:4]) // 11 chars total
-}
-
-// macForName returns a locally-administered MAC derived deterministically
-// from the workload name. First byte sets the locally-administered bit
-// and clears the multicast bit (0x02).
-func macForName(workload string) string {
-	sum := sha256.Sum256([]byte(workload))
-	b := sum[:6]
-	b[0] = (b[0] & 0xFE) | 0x02
-	return fmt.Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", b[0], b[1], b[2], b[3], b[4], b[5])
-}
-
-// guestIPFor deterministically picks 172.20.254.X for a VM based on its
-// name. Collisions are possible at homelab scale but unlikely; if we hit
-// one in practice we'll add a real IPAM.
-func guestIPFor(workload string) string {
-	sum := sha256.Sum256([]byte(workload))
-	// Use two bytes of hash to pick .2 .. .253.
-	host := int(sum[0])<<8 | int(sum[1])
-	host = (host % 252) + 2
-	return fmt.Sprintf("172.20.%d.%d", vmThirdOctet, host)
-}
-
-// kernelIPArg builds the value for the kernel's ip= option.
-// Format: client-ip::server-ip:netmask:hostname:device:autoconf
-func kernelIPArg(guestIP string) string {
-	return fmt.Sprintf("ip=%s::%s:%s::eth0:off", guestIP, vmSubnetGateway, vmSubnetMask)
-}
-
 // setupTAP creates a TAP device and attaches it to br0. Idempotent:
 // an existing TAP or bridge is fine. Ensures br0 itself exists.
 func setupTAP(name string) error {
@@ -500,7 +500,7 @@ func setupTAP(name string) error {
 		return fmt.Errorf("ensure bridge %s: %w", bridgeName, err)
 	}
 	// Try tuntap add; if the name is taken we fall through (could be a
-	// stale device from a crashed VMM). "File exists"/"Resource busy"
+	// stale device from a crashed VM). "File exists"/"Resource busy"
 	// are both success-ish — we'll still re-set master/up below so a
 	// dangling TAP attached to some other bridge gets corrected.
 	addErr := runIP("tuntap", "add", "mode", "tap", "name", name)
@@ -511,8 +511,8 @@ func setupTAP(name string) error {
 		}
 	}
 	if err := runIP("link", "set", name, "master", bridgeName); err != nil {
-		// If the master-set fails because the TAP is still owned by a
-		// dying Firecracker, nuke + recreate once and try again.
+		// If the master-set fails because the TAP is still busy, nuke +
+		// recreate once and try again.
 		if strings.Contains(err.Error(), "Resource busy") || strings.Contains(err.Error(), "does not exist") {
 			_ = runIP("link", "del", name)
 			if err2 := runIP("tuntap", "add", "mode", "tap", "name", name); err2 != nil {
@@ -593,8 +593,8 @@ func runIP(args ...string) error {
 
 // specHashFile is where each VM's runtime.SpecHash gets stashed so a
 // later EnsureRunning tick can detect spec drift after an operator
-// re-apply. Lives in vmDir alongside api.sock / vsock.uds and disappears
-// with the rest of that dir on Remove.
+// re-apply. Lives in vmDir alongside vm-serial.log and disappears with the
+// rest of that dir on Remove.
 const specHashFile = "spec.hash"
 
 func readSpecHash(vmDir string) string {

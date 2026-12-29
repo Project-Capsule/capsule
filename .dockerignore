@@ -1,6 +1,7 @@
 # The build output directory is several GB (rootfs/perm/disk images) and
 # must never enter the docker build context.
-build/
+build/*
+!build/vmlinux
 .git/
 *.swp
 .DS_Store

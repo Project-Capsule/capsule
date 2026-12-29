@@ -41,15 +41,31 @@ type agent struct {
 	started  bool
 	watching bool // a goroutine is polling runc state + reaping exit
 
+	// imageRootfs is true when the VM booted from an initramfs with the
+	// OCI image directory as its root (instead of the legacy shared rootfs
+	// + runc payload path). In that mode the payload is a direct child
+	// process (PID 1 of its own PID namespace), so no runc is involved.
+	imageRootfs   bool
+	payloadCmd    *exec.Cmd
+	payloadDone   chan struct{}
+	payloadEnv    []string
+	rootfsMounted bool
+	stage2Path    string
+	volMu         sync.Mutex
+
 	// volumeMounts holds the host-side mountpoints (e.g. "/oci/workspace")
 	// for every user volume StartPayload mounted. These are mounted
 	// OUTSIDE the runc namespace, so `runc delete` doesn't tear them down
 	// — Stop must explicitly umount them so ext4 commits its journal
-	// before the VM is killed. Without this, writes from the workload
-	// silently vanish: dirty pages drop on the floor when Firecracker is
-	// SIGTERM'd, and the next mounter sees the pre-write state.
+	// before the VM is torn down. Without this, writes from the workload
+	// silently vanish: dirty pages drop on the floor when the VMM stops the
+	// vCPUs, and the next mounter sees the pre-write state.
 	volumeMounts []string
 }
+
+// payloadShareTag is the virtio-9p mount tag under which the host exports the
+// flattened OCI image directory. Must match runtime/microvm/vmm.PayloadShareTag.
+const payloadShareTag = "capsule-payload"
 
 const (
 	// runcBinary is the path to the runc binary inside the shared VM rootfs.
@@ -113,6 +129,9 @@ func (a *agent) Ping(_ context.Context, _ *capsulev1.PingRequest) (*capsulev1.Pi
 // runs the container in detached mode via runc. Output is redirected
 // into payload.log; Logs tails it.
 func (a *agent) StartPayload(_ context.Context, req *capsulev1.StartPayloadRequest) (*capsulev1.StartPayloadResponse, error) {
+	if a.imageRootfs {
+		return a.startImageRootPayload(req)
+	}
 	a.mu.Lock()
 	if a.started {
 		a.mu.Unlock()
@@ -132,8 +151,19 @@ func (a *agent) StartPayload(_ context.Context, req *capsulev1.StartPayloadReque
 	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", mountPoint, err)
 	}
-	if err := syscall.Mount(dev, mountPoint, "ext4", 0, ""); err != nil && err != syscall.EBUSY {
-		return nil, fmt.Errorf("mount %s -> %s: %w", dev, mountPoint, err)
+	// Prefer the virtio-9p directory share (host exports the flattened image
+	// directory with tag "capsule-payload"). Kernels without 9p support (the
+	// current shared kernel image) fail this mount with ENODEV and fall back
+	// to the traditional /dev/vdb ext4 payload disk.
+	var mount9pErr error
+	if err := syscall.Mount(payloadShareTag, mountPoint, "9p", 0, "trans=virtio,version=9p2000.L,msize=65536"); err == nil || err == syscall.EBUSY {
+		// mounted over 9p
+	} else {
+		mount9pErr = err
+		if err := syscall.Mount(dev, mountPoint, "ext4", 0, ""); err != nil && err != syscall.EBUSY {
+			return nil, fmt.Errorf("mount payload: 9p tag %q: %v; fallback %s -> %s: %w",
+				payloadShareTag, mount9pErr, dev, mountPoint, err)
+		}
 	}
 
 	// Ensure the payload has a working /etc/resolv.conf. The OCI image
@@ -343,6 +373,9 @@ func (a *agent) Exec(stream capsulev1.GuestAgent_ExecServer) error {
 	if len(cfg.GetCommand()) == 0 {
 		return fmt.Errorf("command is required")
 	}
+	if a.imageRootfs {
+		return a.execImageRoot(cfg, stream)
+	}
 
 	// Build `runc exec [--tty] [...env...] <id> <argv>`. When the caller
 	// wants a TTY we both (a) allocate a pty for runc via pty.Start below
@@ -363,18 +396,25 @@ func (a *agent) Exec(stream capsulev1.GuestAgent_ExecServer) error {
 
 	cmd := exec.Command(runcBinary, args...)
 
+	// Hold execMu for the runc subprocess lifetime so the PID-1 reap
+	// loop doesn't wait4 its pid before our own cmd.Wait() below can.
+	execMu.Lock()
+	defer execMu.Unlock()
+
+	return runExecStream(cmd, cfg.GetTty(), stream)
+}
+
+// runExecStream runs cmd with stdio bridged to the gRPC Exec bidi stream.
+// TTY mode allocates a pty around cmd; otherwise plain pipes are used.
+func runExecStream(cmd *exec.Cmd, tty bool, stream capsulev1.GuestAgent_ExecServer) error {
 	var (
 		ptmx         *os.File
 		stdinWriter  io.Writer
 		stdoutReader io.Reader
 		stderrReader io.Reader
 	)
-	// Hold execMu for the runc subprocess lifetime so the PID-1 reap
-	// loop doesn't wait4 its pid before our own cmd.Wait() below can.
-	execMu.Lock()
-	defer execMu.Unlock()
 
-	if cfg.GetTty() {
+	if tty {
 		var err error
 		ptmx, err = pty.Start(cmd)
 		if err != nil {
@@ -486,12 +526,15 @@ func (a *agent) Exec(stream capsulev1.GuestAgent_ExecServer) error {
 // unmounts every user volume the payload had attached. The unmount step
 // is the data-safety boundary: ext4 commits its journal on umount(2),
 // and once umount returns the writes are durable on the underlying
-// virtio-blk device. Without it, the host's Remove path SIGTERMs
-// Firecracker moments later and the guest kernel's dirty pages — which
-// include freshly-extracted tarball contents, sqlite writes, etc. —
-// never make it back to the host's LV. Result: silent data loss visible
-// to the next mounter.
+// virtio-blk device. Without it, the host's Remove path tears the VM down
+// moments later and the guest kernel's dirty pages — which include
+// freshly-extracted tarball contents, sqlite writes, etc. — never make it
+// back to the host's LV. Result: silent data loss visible to the next
+// mounter.
 func (a *agent) Stop(_ context.Context, req *capsulev1.StopRequest) (*capsulev1.StopResponse, error) {
+	if a.imageRootfs {
+		return a.stopImageRoot(req)
+	}
 	a.mu.Lock()
 	if !a.started {
 		a.mu.Unlock()

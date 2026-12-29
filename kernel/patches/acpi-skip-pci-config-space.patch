@@ -1,0 +1,19 @@
+Skip installing ACPICA's default PCI config-space handler when the kernel
+was built without CONFIG_PCI (ACPI_PCI_CONFIGURED undefined). Otherwise
+acpi_ev_install_region_handlers() returns AE_BAD_PARAMETER and Linux fails
+to load any ACPI tables, which also hides the virtio-mmio devices that rely
+on ACPI (LNRO0005) in Capsule's microVM platform.
+
+--- a/drivers/acpi/acpica/evhandler.c
++++ b/drivers/acpi/acpica/evhandler.c
+@@ -74,6 +74,11 @@ acpi_status acpi_ev_install_region_handlers(void)
+ 	 */
+ 	for (i = 0; i < ACPI_NUM_DEFAULT_SPACES; i++) {
++#ifndef ACPI_PCI_CONFIGURED
++		if (acpi_gbl_default_address_spaces[i] ==
++		    ACPI_ADR_SPACE_PCI_CONFIG)
++			continue;
++#endif
+ 		status = acpi_ev_install_space_handler(acpi_gbl_root_node,
+ 						       acpi_gbl_default_address_spaces
+ 						       [i],

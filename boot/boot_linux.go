@@ -147,9 +147,9 @@ func loadBridgeModules() {
 	// for up to 60s on first TLS handshake (which is what the first image
 	// pull does), stalling the whole reconciler.
 	// bridge/br_netfilter/veth/nf_nat are required for NETWORK_MODE_BRIDGE.
-	// kvm/kvm_intel/kvm_amd are needed for MicroVM workloads via
-	// Firecracker. On non-virt hosts they'll fail to load — that's fine,
-	// only MicroVM workloads will fail later.
+	// kvm/kvm_intel/kvm_amd are needed for MicroVM workloads via the
+	// in-process KVM engine. On non-virt hosts they'll fail to load — that's
+	// fine, only MicroVM workloads will fail later.
 	// NIC drivers: try every common consumer-mini-PC chip. Modprobe is a
 	// no-op for drivers whose hardware isn't present, so a shotgun load is
 	// fine and keeps the same image bootable on Beelink (Intel I225/I226
@@ -158,7 +158,7 @@ func loadBridgeModules() {
 	for _, m := range []string{
 		"virtio_net", "virtio_rng",
 		"igc", "e1000e", "e1000", "igb", // Intel
-		"r8169", "r8125",                // Realtek
+		"r8169", "r8125", // Realtek
 		"bridge", "br_netfilter", "veth", "nf_nat",
 		"kvm", "kvm_intel", "kvm_amd",
 		// device-mapper for LVM. Without dm_mod, /dev/mapper/control
