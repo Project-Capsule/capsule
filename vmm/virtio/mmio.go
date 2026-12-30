@@ -158,11 +158,11 @@ func (t *Transport) readRegister(off uint32) uint32 {
 		return 0
 	case mmioQueueNum:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.Size)
+			return uint32(q.SizeSnapshot())
 		}
 		return 0
 	case mmioQueueReady:
-		if q := t.selectedQueue(); q != nil && q.Ready {
+		if q := t.selectedQueue(); q != nil && q.ReadySnapshot() {
 			return 1
 		}
 		return 0
@@ -175,27 +175,33 @@ func (t *Transport) readRegister(off uint32) uint32 {
 		return t.deviceStatus
 	case mmioQueueDescLow:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.DescAddr)
+			desc, _, _ := q.AddrsSnapshot()
+			return uint32(desc)
 		}
 	case mmioQueueDescHigh:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.DescAddr >> 32)
+			desc, _, _ := q.AddrsSnapshot()
+			return uint32(desc >> 32)
 		}
 	case mmioQueueDriverLow:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.AvailAddr)
+			_, avail, _ := q.AddrsSnapshot()
+			return uint32(avail)
 		}
 	case mmioQueueDriverHigh:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.AvailAddr >> 32)
+			_, avail, _ := q.AddrsSnapshot()
+			return uint32(avail >> 32)
 		}
 	case mmioQueueDeviceLow:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.UsedAddr)
+			_, _, used := q.AddrsSnapshot()
+			return uint32(used)
 		}
 	case mmioQueueDeviceHigh:
 		if q := t.selectedQueue(); q != nil {
-			return uint32(q.UsedAddr >> 32)
+			_, _, used := q.AddrsSnapshot()
+			return uint32(used >> 32)
 		}
 	case mmioConfigGeneration:
 		return 0
@@ -265,22 +271,16 @@ func (t *Transport) writeRegister(off uint32, v uint32) {
 		if q := t.selectedQueue(); q != nil {
 			size := uint16(v)
 			if size <= q.MaxSize && (size == 0 || size&(size-1) == 0) {
-				q.Size = size
+				q.SetSize(size)
 			}
 		}
 	case mmioQueueReady:
 		if q := t.selectedQueue(); q != nil {
-			ready := v == 1
-			if ready && !q.Ready {
-				q.Ready = true
-				q.InitIndices()
-			} else if !ready {
-				q.Ready = false
-			}
+			q.SetReady(v == 1)
 		}
 	case mmioQueueNotify:
 		if int(v) < len(t.queues) {
-			if q := t.queues[v]; q != nil && q.Ready {
+			if q := t.queues[v]; q != nil && q.ReadySnapshot() {
 				t.dev.Notify(int(v))
 			}
 		}
@@ -300,27 +300,27 @@ func (t *Transport) writeRegister(off uint32, v uint32) {
 		}
 	case mmioQueueDescLow:
 		if q := t.selectedQueue(); q != nil {
-			q.DescAddr = (q.DescAddr & 0xffffffff00000000) | uint64(v)
+			q.SetDescLow(v)
 		}
 	case mmioQueueDescHigh:
 		if q := t.selectedQueue(); q != nil {
-			q.DescAddr = (q.DescAddr & 0xffffffff) | uint64(v)<<32
+			q.SetDescHigh(v)
 		}
 	case mmioQueueDriverLow:
 		if q := t.selectedQueue(); q != nil {
-			q.AvailAddr = (q.AvailAddr & 0xffffffff00000000) | uint64(v)
+			q.SetAvailLow(v)
 		}
 	case mmioQueueDriverHigh:
 		if q := t.selectedQueue(); q != nil {
-			q.AvailAddr = (q.AvailAddr & 0xffffffff) | uint64(v)<<32
+			q.SetAvailHigh(v)
 		}
 	case mmioQueueDeviceLow:
 		if q := t.selectedQueue(); q != nil {
-			q.UsedAddr = (q.UsedAddr & 0xffffffff00000000) | uint64(v)
+			q.SetUsedLow(v)
 		}
 	case mmioQueueDeviceHigh:
 		if q := t.selectedQueue(); q != nil {
-			q.UsedAddr = (q.UsedAddr & 0xffffffff) | uint64(v)<<32
+			q.SetUsedHigh(v)
 		}
 	}
 }

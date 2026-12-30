@@ -54,6 +54,7 @@ type VsockDevice struct {
 	irq       func()
 	activated bool
 	closed    bool
+	onPanic   func(error)
 
 	conns     map[uint32]*VsockConn // keyed by host-side (local) port
 	nextPort  uint32
@@ -100,6 +101,13 @@ func (d *VsockDevice) WriteConfig(uint64, []byte) {}
 func (d *VsockDevice) Queues() []*Queue { return []*Queue{d.rx, d.tx, d.event} }
 
 func (d *VsockDevice) SetIRQ(raise func()) { d.irq = raise }
+
+// SetPanicHandler installs the per-VM fatal callback for goroutine panics.
+func (d *VsockDevice) SetPanicHandler(fn func(error)) {
+	d.mu.Lock()
+	d.onPanic = fn
+	d.mu.Unlock()
+}
 
 func (d *VsockDevice) Activate() {
 	d.mu.Lock()
@@ -159,7 +167,8 @@ func (d *VsockDevice) flushAndRaiseLocked() {
 // stream sockets). Caller holds d.mu.
 func (d *VsockDevice) flushRxLocked() bool {
 	usedAny := false
-	for len(d.pendingRx) > 0 {
+	limit := int(d.rx.SizeSnapshot())
+	for processed := 0; processed < limit && len(d.pendingRx) > 0; processed++ {
 		chain, err := d.rx.PopChain()
 		if chain == nil {
 			break
@@ -232,7 +241,8 @@ func (d *VsockDevice) Notify(q int) {
 func (d *VsockDevice) processTxLocked() {
 	usedAny := false
 	var replies []*vsockOutPacket
-	for {
+	limit := int(d.tx.SizeSnapshot())
+	for processed := 0; processed < limit; processed++ {
 		chain, err := d.tx.PopChain()
 		if chain == nil {
 			break
@@ -242,10 +252,27 @@ func (d *VsockDevice) processTxLocked() {
 			usedAny = true
 			continue
 		}
-		data, rerr := chain.ReadAll(d.mem)
-		if rerr == nil && len(data) >= VsockHeaderSize {
-			hdr, herr := DecodeVsockHeader(data[:VsockHeaderSize])
-			if herr == nil && hdr.Len <= uint32(len(data)-VsockHeaderSize) && hdr.Len <= VsockMaxPayload {
+		// Check total readable chain length against header+max payload before
+		// copying any bytes, then read just the header, then the capped
+		// payload. Malformed/oversized chains are dropped without ever
+		// ReadAll-ing guest-controlled sizes.
+		total := chain.ReadableLen()
+		if total < VsockHeaderSize || total > uint64(VsockHeaderSize+VsockMaxPayload) {
+			_ = d.tx.PushUsed(chain.Head, 0)
+			usedAny = true
+			continue
+		}
+		hdrBuf, herr := chain.ReadOutPrefix(d.mem, VsockHeaderSize)
+		if herr != nil || len(hdrBuf) < VsockHeaderSize {
+			_ = d.tx.PushUsed(chain.Head, 0)
+			usedAny = true
+			continue
+		}
+		hdr, derr := DecodeVsockHeader(hdrBuf)
+		if derr == nil && hdr.Len <= VsockMaxPayload &&
+			uint64(VsockHeaderSize)+uint64(hdr.Len) <= total {
+			data, rerr := chain.ReadOutCapped(d.mem, uint64(VsockHeaderSize+VsockMaxPayload))
+			if rerr == nil && len(data) >= VsockHeaderSize+int(hdr.Len) {
 				payload := data[VsockHeaderSize : VsockHeaderSize+int(hdr.Len)]
 				replies = d.handleGuestPacketLocked(hdr, payload)
 			}
@@ -404,7 +431,9 @@ func (d *VsockDevice) Dial(ctx context.Context, port uint32) (net.Conn, error) {
 	}
 
 	stopWatch := make(chan struct{})
+	onPanic := d.onPanic
 	go func() {
+		defer guardGoroutine("virtio-vsock dial waiter", onPanic)
 		select {
 		case <-ctx.Done():
 			d.mu.Lock()

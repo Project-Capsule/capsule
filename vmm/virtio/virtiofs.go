@@ -75,6 +75,11 @@ func (d *VirtioFSDevice) Activate() {
 
 func (d *VirtioFSDevice) Reset() {
 	d.mu.Lock()
+	// Closing the old server releases its root dirfd and any open file
+	// handles instead of leaking them across a guest reset.
+	if d.server != nil {
+		d.server.close()
+	}
 	d.server = newFuseServer(d.root)
 	d.mu.Unlock()
 }
@@ -97,7 +102,10 @@ func (d *VirtioFSDevice) Notify(q int) {
 		return
 	}
 	usedAny := false
-	for {
+	// Bound the work per doorbell to the queue size so a guest cannot pin a
+	// vCPU inside one Notify call; the next kick re-arms the drain.
+	limit := int(queue.SizeSnapshot())
+	for processed := 0; processed < limit; processed++ {
 		chain, err := queue.PopChain()
 		if chain == nil {
 			break
@@ -142,12 +150,9 @@ func (d *VirtioFSDevice) Close() error {
 		return nil
 	}
 	d.closed = true
-	for _, op := range d.server.opens {
-		if op.file != nil {
-			_ = op.file.Close()
-		}
+	if d.server != nil {
+		d.server.close()
 	}
-	d.server.opens = map[uint64]*fuseOpen{}
 	return nil
 }
 

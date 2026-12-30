@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
 	"github.com/geekgonecrazy/capsule/core/workload"
@@ -95,15 +96,40 @@ func (r *Reconciler) markPendingOnStartup(ctx context.Context) {
 }
 
 // Tick runs one reconciliation pass. Exported for tests.
+//
+// A panic in one workload's reconcile pass must not kill capsuled (PID 1):
+// the top-level recover logs and lets the next tick retry, and each workload
+// is additionally isolated so one bad workload does not skip the rest of the
+// pass. Stopgap alongside the per-VM helper-process isolation in PLAN.md.
 func (r *Reconciler) Tick(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("reconciler: recovered panic in tick",
+				"panic", rec, "stack", string(debug.Stack()))
+		}
+	}()
 	ws, err := r.cfg.Service.List(ctx)
 	if err != nil {
 		slog.Error("reconciler: list workloads", "err", err)
 		return
 	}
 	for _, w := range ws {
-		r.reconcileOne(ctx, w)
+		r.reconcileOneSafely(ctx, w)
 	}
+}
+
+func (r *Reconciler) reconcileOneSafely(ctx context.Context, w *capsulev1.Workload) {
+	name := ""
+	if w != nil {
+		name = w.GetName()
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("reconciler: recovered panic reconciling workload",
+				"workload", name, "panic", rec, "stack", string(debug.Stack()))
+		}
+	}()
+	r.reconcileOne(ctx, w)
 }
 
 func (r *Reconciler) reconcileOne(ctx context.Context, w *capsulev1.Workload) {

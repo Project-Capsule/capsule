@@ -29,6 +29,7 @@ type NinePDevice struct {
 	activated bool
 	closed    bool
 	started   bool
+	onPanic   func(error)
 
 	reqCh   chan []byte
 	reqW    *io.PipeWriter
@@ -75,6 +76,14 @@ func (d *NinePDevice) Queues() []*Queue { return []*Queue{d.queue} }
 
 func (d *NinePDevice) SetIRQ(raise func()) { d.irq = raise }
 
+// SetPanicHandler installs the per-VM fatal callback for the 9p worker
+// goroutines. Stopgap until the per-VM helper process lands.
+func (d *NinePDevice) SetPanicHandler(fn func(error)) {
+	d.mu.Lock()
+	d.onPanic = fn
+	d.mu.Unlock()
+}
+
 // Activate starts the 9p server connection plumbing on first activation.
 func (d *NinePDevice) Activate() {
 	d.mu.Lock()
@@ -92,12 +101,14 @@ func (d *NinePDevice) Activate() {
 	reqR, reqW := io.Pipe()
 	respR, respW := io.Pipe()
 	d.reqW = reqW
+	onPanic := d.onPanic
 
 	// p9 server goroutine: reads requests from reqR, writes replies to
 	// respW. Handle closes both when the client side goes away.
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
+		defer guardGoroutine("virtio-9p server", onPanic)
 		srv := newNinePServer(d.root)
 		_ = srv.Handle(reqR, respW)
 	}()
@@ -106,6 +117,7 @@ func (d *NinePDevice) Activate() {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
+		defer guardGoroutine("virtio-9p request feeder", onPanic)
 		for {
 			select {
 			case msg := <-d.reqCh:
@@ -124,6 +136,7 @@ func (d *NinePDevice) Activate() {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
+		defer guardGoroutine("virtio-9p response parser", onPanic)
 		d.readResponses(respR)
 		_ = respR.Close()
 	}()
@@ -189,7 +202,8 @@ func (d *NinePDevice) Notify(q int) {
 	if d.closed || !d.activated {
 		return
 	}
-	for {
+	limit := int(d.queue.SizeSnapshot())
+	for processed := 0; processed < limit; processed++ {
 		chain, err := d.queue.PopChain()
 		if chain == nil {
 			break

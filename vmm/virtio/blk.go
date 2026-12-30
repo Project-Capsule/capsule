@@ -2,9 +2,7 @@ package virtio
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"sync"
@@ -12,8 +10,20 @@ import (
 
 // Virtio block feature bits (virtio spec 5.2).
 const (
-	blkFeatureRO    uint64 = 1 << 5
-	blkFeatureFlush uint64 = 1 << 9
+	blkFeatureSizeMax uint64 = 1 << 1
+	blkFeatureRO      uint64 = 1 << 5
+	blkFeatureFlush   uint64 = 1 << 9
+)
+
+// blkMaxRequestBytes caps the data payload of a single virtio-blk request.
+// Without it, a guest can post writable descriptors claiming the whole disk
+// image (or up to ~1 TiB via 256 overlapping descriptors) and make the host
+// allocate/read that much RAM in one notification. 4 MiB is far beyond any
+// normal filesystem read/write and is advertised via VIRTIO_BLK_F_SIZE_MAX.
+// Large reads are streamed in fixed chunks instead of one disk-sized buffer.
+const (
+	blkMaxRequestBytes uint64 = 4 << 20
+	blkReadChunkBytes  int    = 64 << 10
 )
 
 // Block request types (virtio_blk.h).
@@ -66,7 +76,7 @@ func NewBlockDevice(file *os.File, size uint64, readOnly bool, mem Memory) *Bloc
 func (b *BlockDevice) DeviceID() uint32 { return DeviceIDBlk }
 
 func (b *BlockDevice) Features() uint64 {
-	f := FeatureVersion1 | blkFeatureFlush
+	f := FeatureVersion1 | blkFeatureFlush | blkFeatureSizeMax
 	if b.readOnly {
 		f |= blkFeatureRO
 	}
@@ -74,8 +84,11 @@ func (b *BlockDevice) Features() uint64 {
 }
 
 func (b *BlockDevice) ReadConfig(offset uint64, p []byte) {
-	var conf [8]byte
-	binary.LittleEndian.PutUint64(conf[:], b.size/blkSectorSize)
+	// struct virtio_blk_config: le64 capacity; le32 size_max (present when
+	// VIRTIO_BLK_F_SIZE_MAX is offered).
+	var conf [12]byte
+	binary.LittleEndian.PutUint64(conf[0:8], b.size/blkSectorSize)
+	binary.LittleEndian.PutUint32(conf[8:12], uint32(blkMaxRequestBytes))
 	for i := range p {
 		o := offset + uint64(i)
 		if o < uint64(len(conf)) {
@@ -122,7 +135,8 @@ func (b *BlockDevice) Notify(q int) {
 		return
 	}
 	usedAny := false
-	for {
+	limit := int(b.queue.SizeSnapshot())
+	for processed := 0; processed < limit; processed++ {
 		chain, err := b.queue.PopChain()
 		if chain == nil {
 			break
@@ -154,7 +168,12 @@ func (b *BlockDevice) handleChain(chain *Chain, chainErr error) uint32 {
 	if chainErr != nil {
 		return writeStatus(blkStatusIOErr)
 	}
-	out, err := chain.ReadOut(b.mem)
+	// Reject absent/over-cap requests before doing any allocation or I/O.
+	// inCap includes the trailing status byte, so data capacity is inCap-1.
+	if inCap-1 > blkMaxRequestBytes {
+		return writeStatus(blkStatusIOErr)
+	}
+	out, err := chain.ReadOutCapped(b.mem, 16+blkMaxRequestBytes)
 	if err != nil || len(out) < 16 {
 		return writeStatus(blkStatusIOErr)
 	}
@@ -169,24 +188,35 @@ func (b *BlockDevice) handleChain(chain *Chain, chainErr error) uint32 {
 	switch reqType {
 	case blkReqIn:
 		readLen := inCap - 1
-		if offset > b.size || readLen > b.size-offset {
+		if readLen > blkMaxRequestBytes || offset > b.size || readLen > b.size-offset {
 			return writeStatus(blkStatusIOErr)
 		}
-		buf := make([]byte, readLen)
-		n, rerr := b.file.ReadAt(buf, int64(offset))
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return writeStatus(blkStatusIOErr)
-		}
-		if uint64(n) != readLen {
-			return writeStatus(blkStatusIOErr)
-		}
-		if err := chain.WriteWritableAt(b.mem, 0, buf); err != nil {
-			return 0
+		// Stream the read in bounded chunks descriptor-by-descriptor rather
+		// than allocating a buffer the size of the request/disk. At most one
+		// 64 KiB chunk exists at a time.
+		chunkBuf := make([]byte, blkReadChunkBytes)
+		written := uint64(0)
+		pos := offset
+		for written < readLen {
+			n := readLen - written
+			if n > uint64(len(chunkBuf)) {
+				n = uint64(len(chunkBuf))
+			}
+			rn, rerr := b.file.ReadAt(chunkBuf[:n], int64(pos))
+			if uint64(rn) != n || (rerr != nil && uint64(rn) < n) {
+				return writeStatus(blkStatusIOErr)
+			}
+			if werr := chain.WriteWritableAt(b.mem, written, chunkBuf[:n]); werr != nil {
+				return 0
+			}
+			written += n
+			pos += n
 		}
 		status := blkStatusOK
 		if err := chain.WriteWritableAt(b.mem, inCap-1, []byte{status}); err != nil {
 			return 0
 		}
+		// readLen is capped well below uint32 max, so this cannot truncate.
 		return uint32(readLen + 1)
 
 	case blkReqOut:
@@ -194,6 +224,9 @@ func (b *BlockDevice) handleChain(chain *Chain, chainErr error) uint32 {
 			return writeStatus(blkStatusIOErr)
 		}
 		data := out[16:]
+		if uint64(len(data)) > blkMaxRequestBytes {
+			return writeStatus(blkStatusIOErr)
+		}
 		if offset > b.size || uint64(len(data)) > b.size-offset {
 			return writeStatus(blkStatusIOErr)
 		}

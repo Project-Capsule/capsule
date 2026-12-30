@@ -91,8 +91,10 @@ func Serve(ctx context.Context, cfg Config) error {
 	// dial() params.
 	srv := grpc.NewServer(
 		grpc.Creds(creds),
-		grpc.UnaryInterceptor(cfg.Auth.Unary()),
-		grpc.StreamInterceptor(cfg.Auth.Stream()),
+		// Recovery wraps auth too so a panic in either the authenticator or a
+		// controller becomes a per-RPC Internal error, never a capsuled crash.
+		grpc.ChainUnaryInterceptor(recoveryUnaryInterceptor(), cfg.Auth.Unary()),
+		grpc.ChainStreamInterceptor(recoveryStreamInterceptor(), cfg.Auth.Stream()),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -91,6 +93,7 @@ func (g *guestMemory) Write(addr uint64, p []byte) error {
 
 type vcpuHandle struct {
 	k   *kvm.VCPU
+	id  int
 	tid atomic.Int32
 }
 
@@ -197,6 +200,20 @@ func (m *Machine) setup() error {
 		return fmt.Errorf("vmm: allocate %d MiB guest memory: %w", m.cfg.MemoryMiB, err)
 	}
 	m.mem = mem
+	// Guest RAM contains every VM's secrets and TLS-key-adjacent memory in the
+	// capsuled address space. MADV_DONTFORK keeps it out of forked children
+	// (capsuled forks ip/iptables/containerd etc.), and MADV_DONTDUMP keeps it
+	// out of any core dump. Best-effort: older kernels may return EINVAL for
+	// DONTDUMP; log and continue rather than failing the VM.
+	for _, adv := range []int{unix.MADV_DONTFORK, unix.MADV_DONTDUMP} {
+		if merr := unix.Madvise(mem, adv); merr != nil {
+			if errors.Is(merr, unix.EINVAL) {
+				slog.Warn("vmm: guest memory madvise unsupported", "advice", adv, "err", merr)
+			} else {
+				slog.Warn("vmm: guest memory madvise failed", "advice", adv, "err", merr)
+			}
+		}
+	}
 	lowSize := total
 	if lowSize > engineboot.MMIOGapStart {
 		lowSize = engineboot.MMIOGapStart
@@ -250,6 +267,7 @@ func (m *Machine) setup() error {
 			return fmt.Errorf("vmm: open tap %s: %w", m.cfg.TapName, err)
 		}
 		m.netDev = virtio.NewNetDevice(m.guestMem, tap, mac)
+		m.netDev.SetPanicHandler(func(err error) { m.requestStop(err) })
 		addDevice(m.netDev)
 	}
 
@@ -258,6 +276,7 @@ func (m *Machine) setup() error {
 		cid = virtio.VsockGuestCID
 	}
 	m.vsockDev = virtio.NewVsockDevice(m.guestMem, cid)
+	m.vsockDev.SetPanicHandler(func(err error) { m.requestStop(err) })
 	addDevice(m.vsockDev)
 
 	for _, sh := range m.cfg.Shares {
@@ -268,6 +287,7 @@ func (m *Machine) setup() error {
 			continue
 		}
 		np := virtio.NewNinePDevice(m.guestMem, sh.Tag, sh.Path)
+		np.SetPanicHandler(func(err error) { m.requestStop(err) })
 		m.ninePs = append(m.ninePs, np)
 		addDevice(np)
 	}
@@ -334,7 +354,7 @@ func (m *Machine) setup() error {
 		if err != nil {
 			return err
 		}
-		vh := &vcpuHandle{k: vc}
+		vh := &vcpuHandle{k: vc, id: i}
 		m.vcpus = append(m.vcpus, vh)
 		if err := configureVCPU(vc, entry, cpuid, gdt); err != nil {
 			return fmt.Errorf("vmm: configure vcpu %d: %w", i, err)
@@ -488,6 +508,18 @@ func (m *Machine) pulseIRQ(gsi uint32) {
 
 func (m *Machine) runVCPU(v *vcpuHandle) {
 	defer m.vcpuWG.Done()
+	// A device handler runs synchronously on this vCPU goroutine for
+	// MMIO/PIO exits. A panic there used to escape to the Go runtime and kill
+	// capsuled (PID 1) — one VM taking down every workload on the box. Convert
+	// it into a per-VM stop with the stack logged. Stopgap until the per-VM
+	// helper process isolates the whole VMM.
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("vmm: recovered vcpu panic",
+				"vcpu", v.id, "panic", r, "stack", string(debug.Stack()))
+			m.requestStop(fmt.Errorf("vmm: vcpu %d panic: %v", v.id, r))
+		}
+	}()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	v.tid.Store(int32(unix.Gettid()))
@@ -718,13 +750,24 @@ func (m *Machine) requestStop(err error) {
 }
 
 func (m *Machine) finalize() {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("vmm: recovered finalize panic",
+				"panic", r, "stack", string(debug.Stack()))
+			m.mu.Lock()
+			if m.stopErr == nil {
+				m.stopErr = fmt.Errorf("vmm: finalize panic: %v", r)
+			}
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
+		m.waitErr = m.stopErr
+		m.mu.Unlock()
+		m.stopping.Store(true)
+		close(m.done)
+	}()
 	m.vcpuWG.Wait()
 	m.closeResources()
-	m.mu.Lock()
-	m.waitErr = m.stopErr
-	m.mu.Unlock()
-	m.stopping.Store(true)
-	close(m.done)
 }
 
 func (m *Machine) closeResources() {

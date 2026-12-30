@@ -8,11 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Linux FUSE opcodes used by the virtio-fs server (include/uapi/linux/fuse.h).
@@ -71,8 +72,23 @@ const (
 	fuseErrNoSpc       = 28
 	fuseErrROFS        = 30
 	fuseErrNameTooLong = 36
+	fuseErrLoop        = 40
+	fuseErrCrossDev    = 18
 	fuseErrNotSup      = 95
 	fuseErrNotPerm     = 1
+)
+
+// FUSE setattr valid-mask bits (include/uapi/linux/fuse.h).
+const (
+	fuseAttrMode     = 1 << 0
+	fuseAttrUID      = 1 << 1
+	fuseAttrGID      = 1 << 2
+	fuseAttrSize     = 1 << 3
+	fuseAttrATime    = 1 << 4
+	fuseAttrMTime    = 1 << 5
+	fuseAttrFH       = 1 << 6
+	fuseAttrATimeNow = 1 << 7
+	fuseAttrMTimeNow = 1 << 8
 )
 
 // fuseAttrLen is sizeof(struct fuse_attr) on x86_64.
@@ -82,13 +98,15 @@ const fuseAttrLen = 88
 // directory. It is pure Go and independent of the virtqueue transport so the
 // encode/decode logic can be unit-tested on any host.
 type fuseServer struct {
-	mu     sync.Mutex
-	root   string
-	nodes  map[uint64]*fuseNode
-	paths  map[string]uint64
-	nextID uint64
-	nextFH uint64
-	opens  map[uint64]*fuseOpen
+	mu      sync.Mutex
+	root    string
+	rootDir *confinedRoot
+	initErr error
+	nodes   map[uint64]*fuseNode
+	paths   map[string]uint64
+	nextID  uint64
+	nextFH  uint64
+	opens   map[uint64]*fuseOpen
 }
 
 type fuseNode struct {
@@ -113,7 +131,28 @@ func newFuseServer(root string) *fuseServer {
 	}
 	s.nodes[1] = &fuseNode{id: 1, rel: ""}
 	s.paths[""] = 1
+	// Open the share root once; every later operation resolves relative to
+	// this dirfd so host-side path resolution can never walk outside the
+	// share. See confine.go for the full rationale.
+	s.rootDir, s.initErr = openConfinedRoot(root)
 	return s
+}
+
+// close releases the root dirfd and all open file/dir handles. Called from
+// VirtioFSDevice.Replace/Close; safe to call when open failed.
+func (s *fuseServer) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for fh, op := range s.opens {
+		if op.file != nil {
+			_ = op.file.Close()
+		}
+		delete(s.opens, fh)
+	}
+	if s.rootDir != nil {
+		_ = s.rootDir.close()
+		s.rootDir = nil
+	}
 }
 
 // handle processes one raw FUSE request (fuse_in_header + body) and returns
@@ -134,6 +173,10 @@ func (s *fuseServer) handle(req []byte) []byte {
 	payload := req[40:end]
 
 	s.mu.Lock()
+	if s.rootDir == nil {
+		s.mu.Unlock()
+		return fuseOutHeader(unique, -fuseErrIO, nil)
+	}
 	body, errno, noReply := s.dispatch(opcode, nodeid, payload)
 	s.mu.Unlock()
 
@@ -265,11 +308,15 @@ func (s *fuseServer) nodeLocked(id uint64) (*fuseNode, bool) {
 	return n, ok
 }
 
-func (s *fuseServer) fullPath(rel string) string {
-	if rel == "" {
-		return s.root
-	}
-	return filepath.Join(s.root, filepath.FromSlash(rel))
+// fuseStat is the subset of stat data FUSE attribute replies need.
+type fuseStat struct {
+	mode  os.FileMode
+	size  int64
+	mtime time.Time
+}
+
+func fuseStatOf(cs confinedStat) fuseStat {
+	return fuseStat{mode: cs.Mode, size: cs.Size, mtime: cs.MTime}
 }
 
 func parentRel(rel string) string {
@@ -306,6 +353,19 @@ func (s *fuseServer) forgetPathLocked(rel string) {
 
 // --- operations -----------------------------------------------------------
 
+// openNodeNoFollow opens the node named by rel with its parent resolved
+// through the confined root and the final component with O_NOFOLLOW. This is
+// used for metadata operations so a final-component swap to a symlink can
+// never redirect the call to a host target outside the share.
+func (s *fuseServer) openNodeNoFollow(rel string, flags int) (int, error) {
+	parentFD, name, err := s.rootDir.openParent(rel)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(parentFD)
+	return unix.Openat(parentFD, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+}
+
 func (s *fuseServer) doLookup(parentID uint64, in []byte) ([]byte, int32, bool) {
 	parent, ok := s.nodeLocked(parentID)
 	if !ok {
@@ -328,13 +388,12 @@ func (s *fuseServer) doLookup(parentID uint64, in []byte) ([]byte, int32, bool) 
 			return nil, fuseErrInval, false
 		}
 	}
-	full := s.fullPath(rel)
-	fi, err := os.Lstat(full)
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
-	return fuseEntryOut(id, fi), 0, false
+	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doGetattr(nodeid uint64) ([]byte, int32, bool) {
@@ -342,65 +401,113 @@ func (s *fuseServer) doGetattr(nodeid uint64) ([]byte, int32, bool) {
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	fi, err := os.Lstat(s.fullPath(n.rel))
+	st, err := s.rootDir.lstatRel(n.rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	return fuseAttrOut(nodeid, fi), 0, false
+	return fuseAttrOut(nodeid, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
-	n, ok := s.nodeLocked(nodeid)
-	if !ok {
-		return nil, fuseErrNoEnt, false
-	}
 	if len(in) < 88 {
 		return nil, fuseErrInval, false
 	}
 	valid := binary.LittleEndian.Uint32(in[0:4])
-	full := s.fullPath(n.rel)
-	if valid&(1<<3) != 0 { // FATTR_SIZE
-		size := int64(binary.LittleEndian.Uint64(in[16:24]))
-		if err := os.Truncate(full, size); err != nil {
-			return nil, errnoFor(err), false
+
+	// Always operate on an fd, never on a path: the fd is either the open
+	// file handle supplied with FATTR_FH or one opened through confined
+	// resolution with O_NOFOLLOW on the final component. A guest swapping
+	// the final component to a symlink after OPEN therefore cannot redirect
+	// truncate/chmod/chown/utimens onto an outside file.
+	fd := -1
+	closeFD := false
+	if valid&fuseAttrFH != 0 {
+		fh := binary.LittleEndian.Uint64(in[8:16])
+		op, ok := s.opens[fh]
+		if !ok || op == nil || op.file == nil {
+			return nil, fuseErrBadF, false
 		}
-	}
-	if valid&(1<<0) != 0 { // FATTR_MODE
-		mode := binary.LittleEndian.Uint32(in[68:72]) & 07777
-		if err := os.Chmod(full, os.FileMode(mode)); err != nil {
-			return nil, errnoFor(err), false
+		fd = int(op.file.Fd())
+	} else {
+		n, ok := s.nodeLocked(nodeid)
+		if !ok {
+			return nil, fuseErrNoEnt, false
 		}
-	}
-	atimeNow := valid&(1<<7) != 0
-	mtimeNow := valid&(1<<8) != 0
-	atimeSet := valid&(1<<4) != 0 || atimeNow
-	mtimeSet := valid&(1<<5) != 0 || mtimeNow
-	if atimeSet || mtimeSet {
-		fi, err := os.Lstat(full)
+		flags := unix.O_RDONLY | unix.O_CLOEXEC
+		if valid&fuseAttrSize != 0 {
+			flags = unix.O_WRONLY | unix.O_CLOEXEC
+		}
+		opened, err := s.openNodeNoFollow(n.rel, flags)
 		if err != nil {
 			return nil, errnoFor(err), false
 		}
-		atime := fi.ModTime()
-		mtime := fi.ModTime()
-		if atimeSet && !atimeNow {
+		fd = opened
+		closeFD = true
+	}
+	if closeFD {
+		defer unix.Close(fd)
+	}
+
+	if valid&fuseAttrSize != 0 {
+		size := int64(binary.LittleEndian.Uint64(in[16:24]))
+		if size < 0 {
+			return nil, fuseErrInval, false
+		}
+		if err := unix.Ftruncate(fd, size); err != nil {
+			return nil, errnoFor(err), false
+		}
+	}
+	if valid&fuseAttrMode != 0 {
+		mode := binary.LittleEndian.Uint32(in[68:72]) & 07777
+		if err := unix.Fchmod(fd, mode); err != nil {
+			return nil, errnoFor(err), false
+		}
+	}
+	if valid&(fuseAttrUID|fuseAttrGID) != 0 {
+		uid, gid := -1, -1
+		if valid&fuseAttrUID != 0 {
+			uid = int(binary.LittleEndian.Uint32(in[76:80]))
+		}
+		if valid&fuseAttrGID != 0 {
+			gid = int(binary.LittleEndian.Uint32(in[80:84]))
+		}
+		if err := unix.Fchown(fd, uid, gid); err != nil {
+			return nil, errnoFor(err), false
+		}
+	}
+	atimeNow := valid&fuseAttrATimeNow != 0
+	mtimeNow := valid&fuseAttrMTimeNow != 0
+	if valid&(fuseAttrATime|fuseAttrMTime) != 0 || atimeNow || mtimeNow {
+		cur, err := statFromFD(fd)
+		if err != nil {
+			return nil, errnoFor(err), false
+		}
+		atime := cur.ATime
+		mtime := cur.MTime
+		if atimeNow {
+			atime = time.Now()
+		} else if valid&fuseAttrATime != 0 {
 			sec := int64(binary.LittleEndian.Uint64(in[32:40]))
 			nsec := int64(binary.LittleEndian.Uint32(in[56:60]))
 			atime = time.Unix(sec, nsec)
 		}
-		if mtimeSet && !mtimeNow {
+		if mtimeNow {
+			mtime = time.Now()
+		} else if valid&fuseAttrMTime != 0 {
 			sec := int64(binary.LittleEndian.Uint64(in[40:48]))
 			nsec := int64(binary.LittleEndian.Uint32(in[60:64]))
 			mtime = time.Unix(sec, nsec)
 		}
-		if err := os.Chtimes(full, atime, mtime); err != nil {
+		tvs := []unix.Timeval{timevalFromTime(atime), timevalFromTime(mtime)}
+		if err := unix.Futimes(fd, tvs); err != nil {
 			return nil, errnoFor(err), false
 		}
 	}
-	fi, err := os.Lstat(full)
+	st, err := statFromFD(fd)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	return fuseAttrOut(nodeid, fi), 0, false
+	return fuseAttrOut(nodeid, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doReadlink(nodeid uint64) ([]byte, int32, bool) {
@@ -408,7 +515,7 @@ func (s *fuseServer) doReadlink(nodeid uint64) ([]byte, int32, bool) {
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	target, err := os.Readlink(s.fullPath(n.rel))
+	target, err := s.rootDir.readlinkRel(n.rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
@@ -426,16 +533,21 @@ func (s *fuseServer) doSymlink(parentID uint64, in []byte) ([]byte, int32, bool)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	full := s.fullPath(rel)
-	if err := os.Symlink(target, full); err != nil {
+	parentFD, base, err := s.rootDir.openParent(rel)
+	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	fi, err := os.Lstat(full)
+	err = unix.Symlinkat(target, parentFD, base)
+	_ = unix.Close(parentFD)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
-	return fuseEntryOut(id, fi), 0, false
+	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
@@ -452,28 +564,36 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	full := s.fullPath(rel)
-	perm := os.FileMode(mode & 07777)
+	parentFD, base, err := s.rootDir.openParent(rel)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	perm := mode & 07777
 	switch mode & 0170000 {
 	case 0100000, 0:
-		f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_RDWR, perm)
-		if err != nil {
-			return nil, errnoFor(err), false
+		fd, oerr := unix.Openat(parentFD, base,
+			unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
+		_ = unix.Close(parentFD)
+		if oerr != nil {
+			return nil, errnoFor(oerr), false
 		}
-		_ = f.Close()
+		_ = unix.Close(fd)
 	case 0010000:
-		if err := syscall.Mkfifo(full, uint32(perm)); err != nil {
-			return nil, errnoFor(err), false
+		oerr := mkfifoAt(parentFD, base, perm)
+		_ = unix.Close(parentFD)
+		if oerr != nil {
+			return nil, errnoFor(oerr), false
 		}
 	default:
+		_ = unix.Close(parentFD)
 		return nil, fuseErrNotSup, false
 	}
-	fi, err := os.Lstat(full)
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
-	return fuseEntryOut(id, fi), 0, false
+	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doMkdir(parentID uint64, in []byte) ([]byte, int32, bool) {
@@ -490,16 +610,21 @@ func (s *fuseServer) doMkdir(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	full := s.fullPath(rel)
-	if err := os.Mkdir(full, os.FileMode(mode)); err != nil {
+	parentFD, base, err := s.rootDir.openParent(rel)
+	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	fi, err := os.Lstat(full)
+	err = unix.Mkdirat(parentFD, base, mode)
+	_ = unix.Close(parentFD)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
-	return fuseEntryOut(id, fi), 0, false
+	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte, int32, bool) {
@@ -512,18 +637,30 @@ func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte,
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	full := s.fullPath(rel)
-	fi, err := os.Lstat(full)
+	parentFD, base, err := s.rootDir.openParent(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	if wantDir && !fi.IsDir() {
+	st, err := statAt(parentFD, base, false)
+	if err != nil {
+		_ = unix.Close(parentFD)
+		return nil, errnoFor(err), false
+	}
+	if wantDir && !st.isDir() {
+		_ = unix.Close(parentFD)
 		return nil, fuseErrNotDir, false
 	}
-	if !wantDir && fi.IsDir() {
+	if !wantDir && st.isDir() {
+		_ = unix.Close(parentFD)
 		return nil, fuseErrIsDir, false
 	}
-	if err := os.Remove(full); err != nil {
+	flags := 0
+	if wantDir {
+		flags = unix.AT_REMOVEDIR
+	}
+	err = unix.Unlinkat(parentFD, base, flags)
+	_ = unix.Close(parentFD)
+	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	s.forgetPathLocked(rel)
@@ -554,9 +691,19 @@ func (s *fuseServer) doRename(oldParentID uint64, in []byte, rename2 bool) ([]by
 	if !ok2 || !ok3 {
 		return nil, fuseErrInval, false
 	}
-	oldFull := s.fullPath(oldRel)
-	newFull := s.fullPath(newRel)
-	if err := os.Rename(oldFull, newFull); err != nil {
+	oldParentFD, oldBase, err := s.rootDir.openParent(oldRel)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	newParentFD, newBase, err := s.rootDir.openParent(newRel)
+	if err != nil {
+		_ = unix.Close(oldParentFD)
+		return nil, errnoFor(err), false
+	}
+	err = unix.Renameat(oldParentFD, oldBase, newParentFD, newBase)
+	_ = unix.Close(oldParentFD)
+	_ = unix.Close(newParentFD)
+	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	// Update path bookkeeping for the moved node and any descendants.
@@ -597,15 +744,27 @@ func (s *fuseServer) doLink(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	if err := os.Link(s.fullPath(oldNode.rel), s.fullPath(rel)); err != nil {
+	oldParentFD, oldBase, err := s.rootDir.openParent(oldNode.rel)
+	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	fi, err := os.Lstat(s.fullPath(rel))
+	newParentFD, newBase, err := s.rootDir.openParent(rel)
+	if err != nil {
+		_ = unix.Close(oldParentFD)
+		return nil, errnoFor(err), false
+	}
+	err = unix.Linkat(oldParentFD, oldBase, newParentFD, newBase, 0)
+	_ = unix.Close(oldParentFD)
+	_ = unix.Close(newParentFD)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
-	return fuseEntryOut(id, fi), 0, false
+	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) allocOpenLocked(rel string, file *os.File, isDir bool) uint64 {
@@ -620,31 +779,36 @@ func (s *fuseServer) doOpen(nodeid uint64, isDir bool, in []byte) ([]byte, int32
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	full := s.fullPath(n.rel)
-	var f *os.File
+	var fd int
+	var err error
 	if isDir {
-		fi, err := os.Stat(full)
+		fd, err = s.rootDir.openRel(n.rel,
+			unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, errnoFor(err), false
-		}
-		if !fi.IsDir() {
-			return nil, fuseErrNotDir, false
 		}
 	} else {
-		fi, err := os.Stat(full)
+		fd, err = s.rootDir.openRel(n.rel, unix.O_RDWR|unix.O_CLOEXEC, 0)
+		if err != nil {
+			fd, err = s.rootDir.openRel(n.rel, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		}
 		if err != nil {
 			return nil, errnoFor(err), false
 		}
-		if fi.IsDir() {
+		st, serr := statFromFD(fd)
+		if serr != nil {
+			_ = unix.Close(fd)
+			return nil, errnoFor(serr), false
+		}
+		if st.isDir() && !isDir {
+			_ = unix.Close(fd)
 			return nil, fuseErrIsDir, false
 		}
-		f, err = os.OpenFile(full, os.O_RDWR, 0)
-		if err != nil {
-			f, err = os.OpenFile(full, os.O_RDONLY, 0)
-		}
-		if err != nil {
-			return nil, errnoFor(err), false
-		}
+	}
+	f := os.NewFile(uintptr(fd), n.rel)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, fuseErrIO, false
 	}
 	fh := s.allocOpenLocked(n.rel, f, isDir)
 	return fuseOpenOut(fh), 0, false
@@ -664,19 +828,29 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	full := s.fullPath(rel)
-	f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_RDWR, os.FileMode(mode))
+	parentFD, base, err := s.rootDir.openParent(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	fi, err := f.Stat()
+	fd, err := unix.Openat(parentFD, base,
+		unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	_ = unix.Close(parentFD)
+	if err != nil {
+		return nil, errnoFor(err), false
+	}
+	f := os.NewFile(uintptr(fd), rel)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, fuseErrIO, false
+	}
+	st, err := statFromFD(fd)
 	if err != nil {
 		_ = f.Close()
 		return nil, errnoFor(err), false
 	}
 	id := s.internLocked(rel)
 	fh := s.allocOpenLocked(rel, f, false)
-	entry := fuseEntryOut(id, fi)
+	entry := fuseEntryOut(id, fuseStatOf(st))
 	return append(entry, fuseOpenOut(fh)...), 0, false
 }
 
@@ -751,11 +925,14 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 		return nil, fuseErrInval, false
 	}
 	op, ok := s.opens[fh]
-	if !ok || !op.isDir {
+	if !ok || !op.isDir || op.file == nil {
 		return nil, fuseErrBadF, false
 	}
-	dirFull := s.fullPath(op.rel)
-	des, err := os.ReadDir(dirFull)
+	// Read from the directory fd stored at OPENDIR time. If the guest (or
+	// host) renamed the directory and replaced its path with a symlink, the
+	// fd still refers to the original inode; readdir never re-resolves a path.
+	dirFD := int(op.file.Fd())
+	names, err := readDirNames(dirFD)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
@@ -763,15 +940,28 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 	type dirEnt struct {
 		name string
 		rel  string
+		st   confinedStat
 	}
-	ents := make([]dirEnt, 0, len(des)+2)
-	ents = append(ents, dirEnt{name: ".", rel: op.rel}, dirEnt{name: "..", rel: parentRel(op.rel)})
-	for _, de := range des {
-		rel := de.Name()
-		if op.rel != "" {
-			rel = op.rel + "/" + de.Name()
+	ents := make([]dirEnt, 0, len(names)+2)
+	if st, serr := statFromFD(dirFD); serr == nil {
+		ents = append(ents, dirEnt{name: ".", rel: op.rel, st: st})
+	}
+	if st, serr := s.rootDir.lstatRel(parentRel(op.rel)); serr == nil {
+		ents = append(ents, dirEnt{name: "..", rel: parentRel(op.rel), st: st})
+	}
+	for _, name := range names {
+		if name == "." || name == ".." {
+			continue
 		}
-		ents = append(ents, dirEnt{name: de.Name(), rel: rel})
+		rel, okc := childRel(op.rel, name)
+		if !okc {
+			continue
+		}
+		st, serr := statAt(dirFD, name, false)
+		if serr != nil {
+			continue
+		}
+		ents = append(ents, dirEnt{name: name, rel: rel, st: st})
 	}
 	if offset < 0 {
 		offset = 0
@@ -779,11 +969,6 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 	out := make([]byte, 0, size)
 	for i := offset; i < len(ents); i++ {
 		e := ents[i]
-		full := s.fullPath(e.rel)
-		fi, lerr := os.Lstat(full)
-		if lerr != nil {
-			continue
-		}
 		id := s.internLocked(e.rel)
 		nameLen := len(e.name)
 		recLen := (24 + nameLen + 7) &^ 7
@@ -797,7 +982,7 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 		putU64(rec[0:8], id)
 		putU64(rec[8:16], uint64(i+1))
 		putU32(rec[16:20], uint32(nameLen))
-		putU32(rec[20:24], direntType(fi.Mode()))
+		putU32(rec[20:24], direntType(e.st.Mode))
 		copy(rec[24:], e.name)
 		out = append(out, rec...)
 	}
@@ -842,28 +1027,28 @@ func fuseOutHeader(unique uint64, errno int32, body []byte) []byte {
 	return out
 }
 
-func fillFuseAttr(dst []byte, nodeid uint64, fi os.FileInfo) {
+func fillFuseAttr(dst []byte, nodeid uint64, fi fuseStat) {
 	clear(dst[:fuseAttrLen])
-	mode := uint32(fi.Mode().Perm())
+	mode := uint32(fi.mode.Perm())
 	switch {
-	case fi.IsDir():
+	case fi.mode.IsDir():
 		mode |= 0040000
-	case fi.Mode()&os.ModeSymlink != 0:
+	case fi.mode&os.ModeSymlink != 0:
 		mode |= 0120000
-	case fi.Mode()&os.ModeNamedPipe != 0:
+	case fi.mode&os.ModeNamedPipe != 0:
 		mode |= 0010000
-	case fi.Mode()&os.ModeSocket != 0:
+	case fi.mode&os.ModeSocket != 0:
 		mode |= 0140000
-	case fi.Mode()&os.ModeCharDevice != 0:
+	case fi.mode&os.ModeCharDevice != 0:
 		mode |= 0020000
-	case fi.Mode()&os.ModeDevice != 0:
+	case fi.mode&os.ModeDevice != 0:
 		mode |= 0060000
 	default:
 		mode |= 0100000
 	}
-	size := uint64(fi.Size())
+	size := uint64(fi.size)
 	blocks := (size + 511) / 512
-	mt := fi.ModTime()
+	mt := fi.mtime
 	sec := uint64(mt.Unix())
 	nsec := uint32(mt.Nanosecond())
 	putU64(dst[0:8], nodeid)
@@ -877,7 +1062,7 @@ func fillFuseAttr(dst []byte, nodeid uint64, fi os.FileInfo) {
 	putU32(dst[56:60], nsec)
 	putU32(dst[60:64], mode)
 	nlink := uint32(1)
-	if fi.IsDir() {
+	if fi.mode.IsDir() {
 		nlink = 2
 	}
 	putU32(dst[64:68], nlink)
@@ -888,7 +1073,7 @@ func fillFuseAttr(dst []byte, nodeid uint64, fi os.FileInfo) {
 	putU32(dst[84:88], 0)
 }
 
-func fuseEntryOut(nodeid uint64, fi os.FileInfo) []byte {
+func fuseEntryOut(nodeid uint64, fi fuseStat) []byte {
 	out := make([]byte, 128)
 	putU64(out[0:8], nodeid)
 	putU64(out[8:16], 0) // generation
@@ -900,7 +1085,7 @@ func fuseEntryOut(nodeid uint64, fi os.FileInfo) []byte {
 	return out
 }
 
-func fuseAttrOut(nodeid uint64, fi os.FileInfo) []byte {
+func fuseAttrOut(nodeid uint64, fi fuseStat) []byte {
 	out := make([]byte, 104)
 	putU64(out[0:8], 1) // attr_valid
 	putU32(out[8:12], 0)
@@ -953,6 +1138,16 @@ func errnoFor(err error) int32 {
 		return 39 // ENOTEMPTY
 	case errors.Is(err, syscall.EINVAL):
 		return fuseErrInval
+	case errors.Is(err, syscall.EXDEV):
+		return fuseErrCrossDev
+	case errors.Is(err, syscall.ELOOP):
+		return fuseErrLoop
+	case errors.Is(err, syscall.EPERM):
+		return fuseErrPerm
+	case errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EOPNOTSUPP):
+		return fuseErrNotSup
+	case errors.Is(err, syscall.ENOTSUP):
+		return fuseErrNotSup
 	default:
 		return fuseErrIO
 	}

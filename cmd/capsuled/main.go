@@ -84,6 +84,7 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(earlyWriters...), &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.Info("capsule starting", "version", version, "pid1", isPID1)
+	hardenProcess()
 
 	bootResult := boot.Result{}
 	if isPID1 {

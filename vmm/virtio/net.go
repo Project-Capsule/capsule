@@ -16,6 +16,16 @@ const (
 // (virtio_net_hdr_v1, including num_buffers), even without MRG_RXBUF.
 const VirtioNetHdrLen = 12
 
+// Ethernet framing limits for this device: advertised MTU 1500 + 14-byte
+// Ethernet header, plus the 12-byte virtio net header on the virtqueue.
+const (
+	netMTU         = 1500
+	netEthHdrLen   = 14
+	netMinFrameLen = netEthHdrLen
+	netMaxFrameLen = netMTU + netEthHdrLen
+	netMaxTxChain  = VirtioNetHdrLen + netMaxFrameLen
+)
+
 // FrameBackend is the host-side packet transport behind a virtio-net device:
 // typically a Linux TAP device, or a fake in tests. Each ReadFrame/WriteFrame
 // carries one raw Ethernet frame without the virtio net header (the virtio
@@ -44,7 +54,8 @@ type NetDevice struct {
 	rxStarted bool
 	rxDone    chan struct{}
 
-	pending [][]byte // frames read from backend waiting for guest RX buffers
+	onPanic func(error) // per-VM fatal callback wired by the Machine
+	pending [][]byte    // frames read from backend waiting for guest RX buffers
 }
 
 // NewNetDevice creates a virtio-net device with the provided guest MAC.
@@ -102,6 +113,15 @@ func (n *NetDevice) Queues() []*Queue { return []*Queue{n.rx, n.tx} }
 
 func (n *NetDevice) SetIRQ(raise func()) { n.irq = raise }
 
+// SetPanicHandler installs the callback invoked if the background RX
+// goroutine panics, so one VM can be stopped instead of taking down the
+// process. Stopgap until the per-VM helper process lands.
+func (n *NetDevice) SetPanicHandler(fn func(error)) {
+	n.mu.Lock()
+	n.onPanic = fn
+	n.mu.Unlock()
+}
+
 func (n *NetDevice) Reset() {}
 
 // Activate starts the background host->guest read loop.
@@ -114,12 +134,14 @@ func (n *NetDevice) Activate() {
 	n.activated = true
 	if !n.rxStarted {
 		n.rxStarted = true
-		go n.readLoop()
+		onPanic := n.onPanic
+		go n.readLoop(onPanic)
 	}
 }
 
-func (n *NetDevice) readLoop() {
+func (n *NetDevice) readLoop(onPanic func(error)) {
 	defer close(n.rxDone)
+	defer guardGoroutine("virtio-net readLoop", onPanic)
 	buf := make([]byte, 64*1024)
 	for {
 		sz, err := n.backend.ReadFrame(buf)
@@ -154,7 +176,8 @@ func (n *NetDevice) readLoop() {
 // ring.
 func (n *NetDevice) flushRxLocked() bool {
 	usedAny := false
-	for len(n.pending) > 0 {
+	limit := int(n.rx.SizeSnapshot())
+	for processed := 0; processed < limit && len(n.pending) > 0; processed++ {
 		chain, err := n.rx.PopChain()
 		if chain == nil {
 			break
@@ -215,7 +238,8 @@ func (n *NetDevice) Notify(q int) {
 
 func (n *NetDevice) processTxLocked() bool {
 	usedAny := false
-	for {
+	limit := int(n.tx.SizeSnapshot())
+	for processed := 0; processed < limit; processed++ {
 		chain, err := n.tx.PopChain()
 		if chain == nil {
 			break
@@ -225,10 +249,16 @@ func (n *NetDevice) processTxLocked() bool {
 			usedAny = true
 			continue
 		}
-		data, rerr := chain.ReadAll(n.mem)
-		if rerr == nil && len(data) >= VirtioNetHdrLen {
+		// Cap the chain before copying: an oversized descriptor chain is
+		// dropped without allocation rather than sparking a 64 MiB copy.
+		data, rerr := chain.ReadAllCapped(n.mem, netMaxTxChain)
+		if rerr == nil && len(data) >= VirtioNetHdrLen+netMinFrameLen {
 			frame := data[VirtioNetHdrLen:]
-			_ = n.backend.WriteFrame(frame)
+			// Drop runts (<14 bytes) and anything over the advertised
+			// MTU+Ethernet header before handing it to the host TAP.
+			if len(frame) >= netMinFrameLen && len(frame) <= netMaxFrameLen {
+				_ = n.backend.WriteFrame(frame)
+			}
 		}
 		_ = n.tx.PushUsed(chain.Head, 0)
 		usedAny = true

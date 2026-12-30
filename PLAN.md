@@ -52,6 +52,46 @@ The in-process Go VMM runs vCPU threads and device models inside capsuled's addr
 
 For single-tenant homelab the current embedded engine is acceptable; this matters most if/when we run untrusted workloads, multi-tenant, or compliance-adjacent workloads. The `vmm/` package is deliberately dependency-free so it can be lifted into a helper process later.
 
+### 0a. VMM security remediation (2026-12-30 audit)
+
+Tracked remediation of the 32 findings from the 2026-12-30 in-process VMM
+security audit (the audit document itself lives outside the repo). Wave 1 is
+shipped and unit-tested on host; waves 2–4 remain. Wave 1 is explicitly a
+stopgap short of the per-VM helper process in §0 above.
+
+- [x] **1 (CRITICAL, wave 1)** — virtio-fs: root dirfd + `openat2(RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS)` confinement, parent `*at` ops, fd-based setattr, stored dirfd readdir; symlink/magic-link escapes rejected.
+- [x] **2 (CRITICAL, wave 1)** — 9p: confinement test confirmed host truncate + xattr through symlink fid on p9 v0.4.1's `localfs`; replaced with confined fd/`*at` backend, symlink-fid setattr/xattr rejected.
+- [x] **3 (HIGH, wave 1 stopgap)** — panic containment: recover per vCPU/device goroutine converts to per-VM `requestStop`, plus reconciler and gRPC recovery interceptors.
+- [ ] **4 (HIGH, wave 1 partial / wave 3 remaining)** — queue/transport races: wave-1 snapshot guard (`Queue.mu`) kills mid-loop divide-by-zero and config races; full queue/transport state-machine locking remains wave 3.
+- [x] **5 (HIGH, wave 1)** — avail-index delta validation marks malformed ring broken; per-doorbell drain budget ≤ queue size in every device `Notify`.
+- [x] **6 (HIGH, wave 1)** — blk 4 MiB request cap + `VIRTIO_BLK_F_SIZE_MAX`, pre-allocation bounds, chunked streaming reads, no `uint32` truncation.
+- [ ] **7 (HIGH, wave 2)** — vsock guest→host receive buffer credit enforcement/cap.
+- [ ] **8 (HIGH, wave 2)** — vsock `pendingRx` count/byte cap and reply coalescing.
+- [ ] **9 (HIGH, wave 2)** — 9p request-size cap at negotiated msize/hard 4 MiB and bounded queued bytes.
+- [x] **10 (HIGH, wave 1)** — p9 `umask(0)` leak eliminated by replacing `localfs` with the confined backend (never touches process umask); regression test asserts umask preserved across Tattach.
+- [ ] **11 (HIGH, wave 2)** — virtio-fs open-handle cap and Reset fd cleanup (Reset now closes old server; cap pending).
+- [ ] **12 (HIGH, wave 4)** — UART serial flood caps/rate limit, IRQ transition, sink off PIO lock.
+- [ ] **13 (HIGH, wave 1 partial / wave 4 remaining)** — guest-RAM `MADV_DONTFORK|MADV_DONTDUMP`, capsuled `PR_SET_DUMPABLE=0` + `oom_score_adj=-500` shipped; admission control/cgroups aggregate caps remain wave 4.
+- [ ] **14 (HIGH, wave 4)** — share disk/inode quotas and honest statfs.
+- [x] **15 (MEDIUM, wave 1 partial / wave 3 remaining)** — net TX MTU+header cap/runt drop and vsock TX header-first size cap before `ReadAll` shipped; `Memory.Validate` pre-allocation check remains wave 3.
+- [ ] **16 (MEDIUM, wave 3)** — vsock credit forgery / `pendingRx` backpressure.
+- [ ] **17 (MEDIUM, wave 3)** — TAP `WriteFrame` bounded wait/drop without holding device lock.
+- [ ] **18 (MEDIUM, wave 4)** — bridge L2 filtering/MAC+IP pinning; partial source-MAC enforcement.
+- [ ] **19 (MEDIUM, wave 3)** — FUSE FORGET/node-table bound and stale-node invalidation.
+- [ ] **20 (MEDIUM, wave 3/4)** — FUSE permission model, open mode honoring, setuid stripping, uid mapping.
+- [ ] **21 (MEDIUM, wave 3)** — FUSE synchronous I/O under locks/readdir cost.
+- [ ] **22 (MEDIUM, wave 2)** — 9p fid and open-fd caps.
+- [ ] **23 (MEDIUM, wave 2)** — 9p xattr write buffering cap (xattrs currently rejected outright).
+- [ ] **24 (MEDIUM, wave 3)** — 9p lock/flush wedge, parser-death pending completion, bounded Close (locks currently ENOSYS).
+- [ ] **25 (MEDIUM, wave 3)** — 9p readdir/tread count bounds (entry count/byte budget + entry cap shipped in new backend; kernel-side errno audit pending).
+- [ ] **26 (MEDIUM, wave 3)** — net RX head-of-line poisoning, pending byte cap, Reset/readLoop recovery.
+- [ ] **27 (MEDIUM, wave 3)** — virtio state machine: config immutable while Ready, status transitions, pre-activation gating.
+- [ ] **28 (MEDIUM, wave 4)** — crash-loop backoff and async guest-ready off the reconcile loop.
+- [ ] **29 (MEDIUM, wave 4)** — teardown stuck-VM tracking/orphan prevention.
+- [ ] **30 (MEDIUM, wave 4)** — `Machine.Start` lifecycle serialization/retry state machine.
+- [ ] **31 (MEDIUM, wave 4)** — teardown races: nil-safe `pulseIRQ`, quiesce memory writers before munmap.
+- [ ] **32 (MEDIUM, wave 4)** — CPUID allowlist/VMX-SVM masking/topology exposure.
+
 ### 1. Resource limits on MicroVMs
 
 Expose `resources: { cpuMillis, memoryMib, pidsMax }` in `MicroVMSpec`. Translate to `linux.resources` in the OCI config `capsule-guest` writes. runc already enforces. Kubernetes-style limits without the indirection.
