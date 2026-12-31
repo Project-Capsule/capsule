@@ -39,7 +39,6 @@ func usedElemAt(mem []byte, usedBase int, i int) (uint32, uint32) {
 	return binary.LittleEndian.Uint32(mem[off:]), binary.LittleEndian.Uint32(mem[off+4:])
 }
 
-
 // dialVsockHarness performs the host-initiated REQUEST/RESPONSE handshake
 // against the test harness and returns the established host-side connection.
 // respAlloc is the buf_alloc the guest advertises in its RESPONSE.

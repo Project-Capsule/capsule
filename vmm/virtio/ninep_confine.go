@@ -417,8 +417,74 @@ func (l *confinedP9File) FSync() error {
 	return p9Err(l.opened.Sync())
 }
 
+// ninePLockWaitTimeout bounds a blocking Tlock (LockFlagsBlock). POSIX
+// F_SETLKW waits unboundedly, but the p9 server runs requests concurrently
+// while its connection state is per-connection — an unbounded wait here is
+// how a two-fid lock contention used to wedge the whole device and hang
+// Close() (finding 24a). After the timeout the reply reports LockStatus
+// "blocked", which the kernel client maps to EAGAIN-style behaviour; a
+// caller that really wants the lock retries. It is a var only so tests can
+// shrink it.
+var ninePLockWaitTimeout = 5 * time.Second
+
+// ninePLockPollInterval is how often a waiting lock retries the non-blocking
+// flock attempt.
+const ninePLockPollInterval = 20 * time.Millisecond
+
+// Lock implements POSIX byte-range-style locks for Tlock using flock(2).
+//
+// Semantics and simplifications, documented honestly:
+//   - locktype ReadLock → LOCK_SH, WriteLock → LOCK_EX, Unlock → LOCK_UN.
+//   - Without LockFlagsBlock the lock is attempted once; on contention the
+//     reply is LockStatusBlocked with no error, exactly what a POSIX
+//     F_SETLK caller expects.
+//   - With LockFlagsBlock the lock retries until the lock is acquired or
+//     ninePLockWaitTimeout elapses, then reports blocked. This deviates from
+//     unbounded POSIX F_SETLKW on purpose: the honest guest uses flock
+//     between VM processes and seconds-scale waits, and an unbounded host
+//     wait is the wedge from finding 24a.
+//   - flock(2) is per open-file-description rather than byte-range, so two
+//     fids opened separately do contend (which is what the wedge test needs)
+//     but byte ranges inside one open are not distinguished. Good enough for
+//     the share's single-VM use and strictly safer than the dependency's
+//     unconditional blocking LOCK_EX for every request type.
 func (l *confinedP9File) Lock(pid int, locktype p9.LockType, flags p9.LockFlags, start, length uint64, client string) (p9.LockStatus, error) {
-	return p9.LockStatusOK, p9linux.ENOSYS
+	if l.opened == nil {
+		return p9.LockStatusError, p9linux.EBADF
+	}
+	fd := int(l.opened.Fd())
+	switch locktype {
+	case p9.Unlock:
+		if err := unix.Flock(fd, unix.LOCK_UN); err != nil {
+			return p9.LockStatusError, p9Err(err)
+		}
+		return p9.LockStatusOK, nil
+	case p9.ReadLock, p9.WriteLock:
+	default:
+		return p9.LockStatusError, p9linux.EINVAL
+	}
+	how := unix.LOCK_SH
+	if locktype == p9.WriteLock {
+		how = unix.LOCK_EX
+	}
+	how |= unix.LOCK_NB
+	deadline := time.Now().Add(ninePLockWaitTimeout)
+	for {
+		err := unix.Flock(fd, how)
+		if err == nil {
+			return p9.LockStatusOK, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+			return p9.LockStatusError, p9Err(err)
+		}
+		// Contended. Non-blocking callers (and blocking callers past the
+		// cap) get the POSIX-style "would block" status instead of hanging
+		// the server pipeline.
+		if flags&p9.LockFlagsBlock == 0 || !time.Now().Before(deadline) {
+			return p9.LockStatusBlocked, nil
+		}
+		time.Sleep(ninePLockPollInterval)
+	}
 }
 
 func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.FileMode, uid p9.UID, gid p9.GID) (p9.File, p9.QID, uint32, error) {

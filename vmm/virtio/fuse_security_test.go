@@ -266,7 +266,13 @@ func TestFuseFinalComponentSwapSetattrFH(t *testing.T) {
 		t.Fatalf("lookup errno=%d", errno)
 	}
 	nodeID := binary.LittleEndian.Uint64(body[0:8])
-	errno, body = fuseDo(t, s, fuseOpOpen, 2, nodeID, make([]byte, 8))
+	// Open O_RDWR (flags=2): with wave-3 access-mode honoring (finding 20),
+	// the server no longer upgrades a read-only open to a writable fd, and
+	// the FATTR_FH truncation below needs a writable fd — exactly as
+	// POSIX ftruncate(2) on an O_RDONLY fd is EINVAL. The security
+	// property under test (the fh targets the ORIGINAL inode, not the
+	// swapped symlink) is unchanged.
+	errno, body = fuseDo(t, s, fuseOpOpen, 2, nodeID, []byte{2, 0, 0, 0, 0, 0, 0, 0})
 	if errno != 0 {
 		t.Fatalf("open errno=%d", errno)
 	}

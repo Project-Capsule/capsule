@@ -129,7 +129,16 @@ func mountAndPivotRootfs(transport string) error {
 	data := "trans=virtio,version=9p2000.L,msize=262144"
 	if transport == "virtiofs" {
 		fstype = "virtiofs"
-		data = ""
+		// default_permissions makes the FUSE kernel side enforce
+		// mode/uid/gid against the requesting uid (fs/fuse/inode.c
+		// OPT_DEFAULT_PERMISSIONS). It is a mount option, not an INIT
+		// protocol flag, so the server cannot turn it on itself. The
+		// host server answers truthful host attributes (uid/gid/mode of
+		// the real file), and everything in the share is host-root-owned,
+		// so the boot path (which runs as root in the guest) is unaffected
+		// while non-root guest processes now get real permission checks
+		// instead of an always-allow server.
+		data = "default_permissions"
 	}
 	if err := syscall.Mount(rootfsShareTag, newRoot, fstype, 0, data); err != nil {
 		return fmt.Errorf("mount %s rootfs %q at %s: %w", fstype, rootfsShareTag, newRoot, err)

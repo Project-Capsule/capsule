@@ -51,6 +51,16 @@ const (
 
 // FUSE init flags we advertise. Keep conservative: big writes only; no DAX,
 // no writeback cache, no readdirplus, no ACLs.
+//
+// Permission model (finding 20): there is deliberately no
+// FUSE_DEFAULT_PERMISSIONS bit here because it is not part of the modern
+// /dev/fuse INIT protocol — it is a mount option of the FUSE filesystem
+// itself (fs/fuse/inode.c parse_fuse_opt: OPT_DEFAULT_PERMISSIONS), which
+// makes the guest KERNEL enforce mode/uid/gid against the requester uid from
+// the request header. capsule-guest therefore mounts the virtiofs share with
+// -o default_permissions, and this server's job is to answer with truthful
+// attributes (real host uid/gid/mode below) rather than fabricating uid 0
+// for everything. See the fuseServer doc comment for the raw-FUSE caveats.
 const (
 	fuseFlagAsyncRead = 1 << 0
 	fuseFlagBigWrites = 1 << 5
@@ -66,18 +76,17 @@ const (
 	fuseErrBadF        = 9
 	fuseErrAcces       = 13
 	fuseErrExist       = 17
+	fuseErrCrossDev    = 18
 	fuseErrNotDir      = 20
 	fuseErrIsDir       = 21
 	fuseErrInval       = 22
-	fuseErrNoFile      = 23
-	fuseErrMFile       = 24
+	fuseErrNoFile      = 23 // ENFILE
+	fuseErrMFile       = 24 // EMFILE
 	fuseErrNoSpc       = 28
 	fuseErrROFS        = 30
 	fuseErrNameTooLong = 36
 	fuseErrLoop        = 40
-	fuseErrCrossDev    = 18
 	fuseErrNotSup      = 95
-	fuseErrNotPerm     = 1
 )
 
 // FUSE setattr valid-mask bits (include/uapi/linux/fuse.h).
@@ -93,6 +102,15 @@ const (
 	fuseAttrMTimeNow = 1 << 8
 )
 
+// fuseSetuidBit/fuseSetgidBit are the setuid/setgid mode bits stripped from
+// guest-supplied create/chmod modes (finding 20): the share is exported by
+// capsuled running as host root, so a guest could otherwise mint setuid-root
+// executables on the host filesystem.
+const (
+	fuseSetuidBit uint32 = 04000
+	fuseSetgidBit uint32 = 02000
+)
+
 // fuseAttrLen is sizeof(struct fuse_attr) on x86_64.
 const fuseAttrLen = 88
 
@@ -102,9 +120,41 @@ const fuseAttrLen = 88
 // the control API. Exceeding the cap returns EMFILE on OPEN/CREATE.
 const fuseMaxOpenHandles = 1024
 
+// fuseMaxNodes caps the node table (both maps; one entry each per node).
+// Without it, LOOKUP/READDIR of a large tree grows the table without bound
+// for the server's lifetime (finding 19). 65536 entries (~10 MiB worst case
+// with path strings) is far beyond any honest rootfs working set; hitting
+// the cap returns ENFILE, and the guest's FORGETs release entries.
+const fuseMaxNodes = 65536
+
 // fuseServer implements the host side of the FUSE protocol over a local
 // directory. It is pure Go and independent of the virtqueue transport so the
 // encode/decode logic can be unit-tested on any host.
+//
+// Node identity (finding 19): nodes map FUSE nodeids to confined relative
+// paths. LOOKUP/CREATE/MKDIR/SYMLINK/MKNOD/LINK hand the guest a lookup
+// reference (like the FUSE protocol's nlookup accounting); FORGET /
+// BATCH_FORGET decrement it and the node is evicted at zero. Unlink and
+// rename-overwrite invalidate eagerly instead: a node whose path no longer
+// resolves to the file the guest looked up is destroyed immediately, so a
+// stale nodeid can never alias a different file (operations on it return
+// ENOENT; the kernel-side FORGETs for the dead ids are ignored).
+//
+// Permission model (finding 20): see the INIT comment above. Server-side,
+// attribute replies carry the real host file's uid/gid/mode (confined-root
+// semantics: the guest sees the host's modes; everything is host-root-owned
+// today, and the honest guest mount runs as root — which the kernel-side
+// default_permissions check then always passes, matching the previous
+// fabricated-uid-0 behaviour for the boot path), ACCESS requires the node to
+// exist and defers the actual decision to the kernel check, and
+// create/setattr modes have setuid/setgid stripped.
+//
+// Concurrency (finding 21): s.mu guards only the node/open-handle tables.
+// Host filesystem I/O (stat/open/read/write/readdir/fsync) runs WITHOUT s.mu
+// held — ops snapshot the node path or handle pointer under the lock, do the
+// I/O outside, and re-take the lock briefly for table updates. Races between
+// concurrent ops resolve through the confined layer's *at semantics, which
+// never follow symlinks and never resolve outside the share.
 type fuseServer struct {
 	mu      sync.Mutex
 	root    string
@@ -118,17 +168,41 @@ type fuseServer struct {
 	// maxOpens is the per-server open-handle cap (fuseMaxOpenHandles in
 	// production; overridable in tests to avoid opening 1024 real fds).
 	maxOpens int
+	// maxNodes is the node-table cap (fuseMaxNodes in production).
+	maxNodes int
+	// evictables is a FIFO of node ids that hold no lookup references
+	// (currently only READDIR internings). When the table is full, the
+	// oldest unreferenced node is evicted to make room.
+	evictables []uint64
 }
 
 type fuseNode struct {
 	id  uint64
 	rel string // slash-separated path relative to root; "" is the root
+	// refs counts lookup references held by the guest kernel. Zero means
+	// the node is only known from READDIR and is evictable.
+	refs uint64
 }
 
 type fuseOpen struct {
 	file  *os.File
 	rel   string
 	isDir bool
+	// dirIno/dirDev pin the directory the handle was opened on. READDIR
+	// verifies op.rel still resolves to the same inode before interning
+	// entries under paths derived from op.rel, so a directory swapped
+	// underneath a stale path cannot make readdir alias different files.
+	dirIno uint64
+	dirDev uint64
+	// dirIndex is the next RAW entry index to serve (0-based over the
+	// getdents output; raw r sits at guest position r+2 because "." and
+	// ".." are synthesised at positions 0 and 1) and dirCookie the last
+	// resume cookie handed to the guest. dirPending holds entries read
+	// from the stream but not yet encoded (read-ahead beyond the last
+	// page's byte budget). All three are updated under s.mu.
+	dirIndex   int
+	dirCookie  uint64
+	dirPending []rawDirEnt
 }
 
 func newFuseServer(root string) *fuseServer {
@@ -140,8 +214,9 @@ func newFuseServer(root string) *fuseServer {
 		nextFH:   1,
 		opens:    map[uint64]*fuseOpen{},
 		maxOpens: fuseMaxOpenHandles,
+		maxNodes: fuseMaxNodes,
 	}
-	s.nodes[1] = &fuseNode{id: 1, rel: ""}
+	s.nodes[1] = &fuseNode{id: 1, rel: "", refs: 1}
 	s.paths[""] = 1
 	// Open the share root once; every later operation resolves relative to
 	// this dirfd so host-side path resolution can never walk outside the
@@ -169,7 +244,11 @@ func (s *fuseServer) close() {
 
 // handle processes one raw FUSE request (fuse_in_header + body) and returns
 // the complete reply (fuse_out_header + body), or nil when no reply is
-// expected (FORGET/INTERRUPT).
+// expected (FORGET/INTERRUPT/BATCH_FORGET).
+//
+// s.mu is NOT held across the dispatch: host filesystem I/O runs outside the
+// node-table lock (finding 21). dispatch re-takes the lock for each table
+// access it needs.
 func (s *fuseServer) handle(req []byte) []byte {
 	if len(req) < 40 {
 		return nil
@@ -185,12 +264,12 @@ func (s *fuseServer) handle(req []byte) []byte {
 	payload := req[40:end]
 
 	s.mu.Lock()
-	if s.rootDir == nil {
-		s.mu.Unlock()
+	rootOK := s.rootDir != nil
+	s.mu.Unlock()
+	if !rootOK {
 		return fuseOutHeader(unique, -fuseErrIO, nil)
 	}
 	body, errno, noReply := s.dispatch(opcode, nodeid, payload)
-	s.mu.Unlock()
 
 	if noReply {
 		return nil
@@ -203,7 +282,19 @@ func (s *fuseServer) handle(req []byte) []byte {
 
 func (s *fuseServer) dispatch(opcode uint32, nodeid uint64, in []byte) (out []byte, errno int32, noReply bool) {
 	switch opcode {
-	case fuseOpForget, fuseOpBatchForget, fuseOpInterrupt:
+	case fuseOpForget:
+		if len(in) >= 8 {
+			s.doForget(nodeid, binary.LittleEndian.Uint64(in[0:8]))
+		}
+		return nil, 0, true
+	case fuseOpBatchForget:
+		s.doBatchForget(in)
+		return nil, 0, true
+	case fuseOpInterrupt:
+		// INTERRUPT is advisory and we process each request synchronously
+		// to completion; there is no request to cancel mid-flight. The
+		// kernel treats a missing INTERRUPT reply as "operation already
+		// finished".
 		return nil, 0, true
 	case fuseOpInit:
 		return s.doInit(in), 0, false
@@ -254,9 +345,9 @@ func (s *fuseServer) dispatch(opcode uint32, nodeid uint64, in []byte) (out []by
 	case fuseOpStatfs:
 		return s.doStatfs(), 0, false
 	case fuseOpAccess:
-		return nil, 0, false
+		return s.doAccess(nodeid)
 	case fuseOpDestroy:
-		return nil, 0, false
+		return s.doDestroy(), 0, false
 	default:
 		return nil, fuseErrNotSup, false
 	}
@@ -303,32 +394,155 @@ func cleanRel(rel string) string {
 	return path.Clean("/" + rel)[1:]
 }
 
-func (s *fuseServer) internLocked(rel string) uint64 {
+// nodeRelLocked returns the node's confined path, or ok=false when the nodeid
+// is unknown (stale/never interned/forgotten). Caller holds s.mu.
+func (s *fuseServer) nodeRelLocked(nodeid uint64) (string, bool) {
+	n, ok := s.nodes[nodeid]
+	if !ok || n == nil {
+		return "", false
+	}
+	return n.rel, true
+}
+
+// internLocked returns the node id for rel, creating it (subject to the
+// table cap) if no node maps to that path yet. lookupRef grants one FUSE
+// lookup reference — the guest kernel holds it and will eventually FORGET
+// it. Repeated lookups of the same path take further references on the same
+// node. Caller holds s.mu.
+func (s *fuseServer) internLocked(rel string, lookupRef bool) (uint64, error) {
 	rel = cleanRel(rel)
+	ref := uint64(0)
+	if lookupRef {
+		ref = 1
+	}
 	if id, ok := s.paths[rel]; ok {
-		return id
+		if n := s.nodes[id]; n != nil {
+			n.refs += ref
+		}
+		return id, nil
+	}
+	if len(s.nodes) >= s.maxNodes && !s.evictUnreferencedLocked() {
+		return 0, syscall.ENFILE
 	}
 	id := s.nextID
 	s.nextID++
-	s.nodes[id] = &fuseNode{id: id, rel: rel}
+	n := &fuseNode{id: id, rel: rel, refs: ref}
+	s.nodes[id] = n
 	s.paths[rel] = id
-	return id
+	if ref == 0 {
+		s.evictables = append(s.evictables, id)
+	}
+	return id, nil
 }
 
-func (s *fuseServer) nodeLocked(id uint64) (*fuseNode, bool) {
-	n, ok := s.nodes[id]
-	return n, ok
+// evictUnreferencedLocked drops the oldest unreferenced node to make room in
+// the table. Returns false when every node still holds a lookup reference —
+// the guest must FORGET before the table can shrink (that is the ENFILE
+// case: hard-capped and nothing forgotten).
+func (s *fuseServer) evictUnreferencedLocked() bool {
+	for len(s.evictables) > 0 {
+		id := s.evictables[0]
+		s.evictables = s.evictables[1:]
+		n, ok := s.nodes[id]
+		if !ok || n == nil || n.refs != 0 {
+			continue // already evicted or since referenced: lazily skipped
+		}
+		if cur, okp := s.paths[n.rel]; okp && cur == id {
+			delete(s.paths, n.rel)
+		}
+		delete(s.nodes, id)
+		return true
+	}
+	return false
+}
+
+// dropNodeLocked removes a node and its path mapping immediately (eager
+// invalidation for unlink/rename-overwrite). Stale nodeids later fail
+// nodeRelLocked with ENOENT, and their eventual FORGETs are ignored. If the
+// node held no lookup refs it must also be removed from the evictables FIFO
+// — that happens lazily in evictUnreferencedLocked.
+func (s *fuseServer) dropNodeLocked(id uint64, rel string) {
+	if cur, okp := s.paths[rel]; okp && cur == id {
+		delete(s.paths, rel)
+	}
+	delete(s.nodes, id)
+}
+
+// invalidateSubtreeLocked removes the node/path records for rel and every
+// path beneath it (directory overwrite/removal).
+func (s *fuseServer) invalidateSubtreeLocked(rel string) {
+	prefix := rel + "/"
+	for p, id := range s.paths {
+		if p == rel || strings.HasPrefix(p, prefix) {
+			delete(s.paths, p)
+			delete(s.nodes, id)
+		}
+	}
+}
+
+// doForget applies one FORGET: the kernel releases nlookup references on
+// nodeid; at zero the node is evicted. Unknown ids (already eagerly
+// invalidated) are ignored. No reply is sent.
+func (s *fuseServer) doForget(nodeid uint64, nlookup uint64) {
+	if nlookup == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeid]
+	if !ok || n == nil {
+		return
+	}
+	if nlookup > n.refs {
+		nlookup = n.refs
+	}
+	n.refs -= nlookup
+	if n.refs == 0 && nodeid != 1 {
+		if cur, okp := s.paths[n.rel]; okp && cur == nodeid {
+			delete(s.paths, n.rel)
+		}
+		delete(s.nodes, nodeid)
+	}
+}
+
+// doBatchForget processes a fuse_batch_forget_in followed by count
+// fuse_forget_one records (nodeid, nlookup pairs). No reply is sent.
+func (s *fuseServer) doBatchForget(in []byte) {
+	if len(in) < 8 {
+		return
+	}
+	count := int(binary.LittleEndian.Uint32(in[0:4]))
+	if count < 0 || count > len(in)/16 {
+		count = len(in) / 16
+	}
+	for i := 0; i < count; i++ {
+		rec := in[8+i*16:]
+		if len(rec) < 16 {
+			return
+		}
+		s.doForget(binary.LittleEndian.Uint64(rec[0:8]), binary.LittleEndian.Uint64(rec[8:16]))
+	}
 }
 
 // fuseStat is the subset of stat data FUSE attribute replies need.
 type fuseStat struct {
-	mode  os.FileMode
-	size  int64
-	mtime time.Time
+	mode    os.FileMode
+	rawMode uint32
+	size    int64
+	mtime   time.Time
+	uid     uint32
+	gid     uint32
 }
 
 func fuseStatOf(cs confinedStat) fuseStat {
-	return fuseStat{mode: cs.Mode, size: cs.Size, mtime: cs.MTime}
+	return fuseStat{
+		mode:    cs.Mode,
+		rawMode: cs.RawMode,
+		size:    cs.Size,
+		mtime:   cs.MTime,
+		uid:     cs.UID,
+		gid:     cs.GID,
+	}
 }
 
 func parentRel(rel string) string {
@@ -352,17 +566,6 @@ func childRel(parent, name string) (string, bool) {
 	return parent + "/" + name, true
 }
 
-func (s *fuseServer) forgetPathLocked(rel string) {
-	rel = cleanRel(rel)
-	prefix := rel + "/"
-	for p, id := range s.paths {
-		if p == rel || strings.HasPrefix(p, prefix) {
-			delete(s.paths, p)
-			delete(s.nodes, id)
-		}
-	}
-}
-
 // --- operations -----------------------------------------------------------
 
 // openNodeNoFollow opens the node named by rel with its parent resolved
@@ -379,7 +582,11 @@ func (s *fuseServer) openNodeNoFollow(rel string, flags int) (int, error) {
 }
 
 func (s *fuseServer) doLookup(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	// Snapshot the parent path under the lock, then stat and intern
+	// outside it. The final intern re-takes the lock.
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
@@ -390,12 +597,12 @@ func (s *fuseServer) doLookup(parentID uint64, in []byte) ([]byte, int32, bool) 
 	var rel string
 	switch name {
 	case ".":
-		rel = parent.rel
+		rel = parentRelPath
 	case "..":
-		rel = parentRel(parent.rel)
+		rel = parentRel(parentRelPath)
 	default:
 		var ok2 bool
-		rel, ok2 = childRel(parent.rel, name)
+		rel, ok2 = childRel(parentRelPath, name)
 		if !ok2 {
 			return nil, fuseErrInval, false
 		}
@@ -404,20 +611,45 @@ func (s *fuseServer) doLookup(parentID uint64, in []byte) ([]byte, int32, bool) 
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
+	s.mu.Lock()
+	id, ierr := s.internLocked(rel, true)
+	s.mu.Unlock()
+	if ierr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doGetattr(nodeid uint64) ([]byte, int32, bool) {
-	n, ok := s.nodeLocked(nodeid)
+	s.mu.Lock()
+	rel, ok := s.nodeRelLocked(nodeid)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	st, err := s.rootDir.lstatRel(n.rel)
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
 	return fuseAttrOut(nodeid, fuseStatOf(st)), 0, false
+}
+
+// doAccess implements FUSE ACCESS (finding 20): the node must exist; the
+// actual permission decision is made by the guest kernel via
+// default_permissions (see doInit). A raw-FUSE guest that never negotiates
+// kernel-side checks only learns whether a node exists — it is root inside
+// its own VM either way.
+func (s *fuseServer) doAccess(nodeid uint64) ([]byte, int32, bool) {
+	s.mu.Lock()
+	rel, ok := s.nodeRelLocked(nodeid)
+	s.mu.Unlock()
+	if !ok {
+		return nil, fuseErrNoEnt, false
+	}
+	if _, err := s.rootDir.lstatRel(rel); err != nil {
+		return nil, errnoFor(err), false
+	}
+	return nil, 0, false
 }
 
 func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
@@ -435,13 +667,17 @@ func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
 	closeFD := false
 	if valid&fuseAttrFH != 0 {
 		fh := binary.LittleEndian.Uint64(in[8:16])
+		s.mu.Lock()
 		op, ok := s.opens[fh]
+		s.mu.Unlock()
 		if !ok || op == nil || op.file == nil {
 			return nil, fuseErrBadF, false
 		}
 		fd = int(op.file.Fd())
 	} else {
-		n, ok := s.nodeLocked(nodeid)
+		s.mu.Lock()
+		rel, ok := s.nodeRelLocked(nodeid)
+		s.mu.Unlock()
 		if !ok {
 			return nil, fuseErrNoEnt, false
 		}
@@ -449,7 +685,7 @@ func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
 		if valid&fuseAttrSize != 0 {
 			flags = unix.O_WRONLY | unix.O_CLOEXEC
 		}
-		opened, err := s.openNodeNoFollow(n.rel, flags)
+		opened, err := s.openNodeNoFollow(rel, flags)
 		if err != nil {
 			return nil, errnoFor(err), false
 		}
@@ -471,6 +707,9 @@ func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
 	}
 	if valid&fuseAttrMode != 0 {
 		mode := binary.LittleEndian.Uint32(in[68:72]) & 07777
+		// Strip setuid/setgid: the guest must not mint setuid-root host
+		// files through chmod either (finding 20).
+		mode &^= fuseSetuidBit | fuseSetgidBit
 		if err := unix.Fchmod(fd, mode); err != nil {
 			return nil, errnoFor(err), false
 		}
@@ -523,11 +762,13 @@ func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
 }
 
 func (s *fuseServer) doReadlink(nodeid uint64) ([]byte, int32, bool) {
-	n, ok := s.nodeLocked(nodeid)
+	s.mu.Lock()
+	rel, ok := s.nodeRelLocked(nodeid)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	target, err := s.rootDir.readlinkRel(n.rel)
+	target, err := s.rootDir.readlinkRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
@@ -535,13 +776,15 @@ func (s *fuseServer) doReadlink(nodeid uint64) ([]byte, int32, bool) {
 }
 
 func (s *fuseServer) doSymlink(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
 	name, rest := splitCString(in)
 	target := cstring(rest)
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
@@ -558,12 +801,19 @@ func (s *fuseServer) doSymlink(parentID uint64, in []byte) ([]byte, int32, bool)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
+	s.mu.Lock()
+	id, ierr := s.internLocked(rel, true)
+	s.mu.Unlock()
+	if ierr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
@@ -572,7 +822,7 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 	}
 	mode := binary.LittleEndian.Uint32(in[0:4])
 	name := cstring(in[16:])
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
@@ -580,7 +830,7 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	perm := mode & 07777
+	perm := mode & 07777 &^ (fuseSetuidBit | fuseSetgidBit)
 	switch mode & 0170000 {
 	case 0100000, 0:
 		fd, oerr := unix.Openat(parentFD, base,
@@ -604,21 +854,28 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
+	s.mu.Lock()
+	id, ierr := s.internLocked(rel, true)
+	s.mu.Unlock()
+	if ierr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doMkdir(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
 	if len(in) < 8 {
 		return nil, fuseErrInval, false
 	}
-	mode := binary.LittleEndian.Uint32(in[0:4]) & 07777
+	mode := binary.LittleEndian.Uint32(in[0:4]) & 07777 &^ (fuseSetuidBit | fuseSetgidBit)
 	name := cstring(in[8:])
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
@@ -635,17 +892,24 @@ func (s *fuseServer) doMkdir(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
+	s.mu.Lock()
+	id, ierr := s.internLocked(rel, true)
+	s.mu.Unlock()
+	if ierr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
 func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
 	name := cstring(in)
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
@@ -675,34 +939,57 @@ func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte,
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	s.forgetPathLocked(rel)
+	// The path no longer resolves to the file the guest looked up:
+	// invalidate the node (and the subtree for a removed directory) so a
+	// stale nodeid cannot alias whatever is created at that path next
+	// (finding 19).
+	s.mu.Lock()
+	s.invalidateSubtreeLocked(rel)
+	s.mu.Unlock()
 	return nil, 0, false
 }
 
 func (s *fuseServer) doRename(oldParentID uint64, in []byte, rename2 bool) ([]byte, int32, bool) {
-	oldParent, ok := s.nodeLocked(oldParentID)
+	// Snapshot the affected paths under the lock (the I/O below runs without
+	// s.mu and must not read live table state), then do the rename, then
+	// re-take the lock for the bookkeeping update.
+	s.mu.Lock()
+	oldParentRel, ok := s.nodeRelLocked(oldParentID)
+	newParentRel := ""
+	if ok && len(in) >= 8 {
+		newParentRel, ok = s.nodeRelLocked(binary.LittleEndian.Uint64(in[0:8]))
+	}
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	hdrLen := 8
+	nameOff := 8
 	if rename2 {
-		hdrLen = 16
+		nameOff = 16
 	}
-	if len(in) < hdrLen {
+	if len(in) < nameOff {
 		return nil, fuseErrInval, false
 	}
-	newParentID := binary.LittleEndian.Uint64(in[0:8])
-	newParent, ok := s.nodeLocked(newParentID)
-	if !ok {
-		return nil, fuseErrNoEnt, false
-	}
-	oldName, rest := splitCString(in[hdrLen:])
-	newName := cstring(rest)
-	oldRel, ok2 := childRel(oldParent.rel, oldName)
-	newRel, ok3 := childRel(newParent.rel, newName)
+	oldName, rest := splitCString(in[nameOff:])
+	newName, _ := splitCString(rest)
+	oldRel, ok2 := childRel(oldParentRel, oldName)
+	newRel, ok3 := childRel(newParentRel, newName)
 	if !ok2 || !ok3 {
 		return nil, fuseErrInval, false
 	}
+	return s.renameIO(oldRel, newRel)
+}
+
+// renameIO performs the rename syscall outside any lock and then re-homes
+// the path bookkeeping under the lock (finding 19):
+//  1. the node (and subtree) that previously occupied newRel is
+//     invalidated — a rename overwrite means its nodeid would alias
+//     the moved file;
+//  2. the moved node's subtree paths are re-homed from oldRel to newRel;
+//  3. open dir handles whose rel was inside the moved subtree are re-homed
+//     too, so READDIR's op.rel stays accurate (READDIR additionally
+//     verifies the inode).
+func (s *fuseServer) renameIO(oldRel, newRel string) ([]byte, int32, bool) {
 	oldParentFD, oldBase, err := s.rootDir.openParent(oldRel)
 	if err != nil {
 		return nil, errnoFor(err), false
@@ -718,7 +1005,8 @@ func (s *fuseServer) doRename(oldParentID uint64, in []byte, rename2 bool) ([]by
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	// Update path bookkeeping for the moved node and any descendants.
+	s.mu.Lock()
+	s.invalidateSubtreeLocked(newRel)
 	prefix := oldRel + "/"
 	updates := map[string]uint64{}
 	for p, id := range s.paths {
@@ -735,28 +1023,37 @@ func (s *fuseServer) doRename(oldParentID uint64, in []byte, rename2 bool) ([]by
 			n.rel = np
 		}
 	}
+	for _, op := range s.opens {
+		if op.rel == oldRel || strings.HasPrefix(op.rel+"/", prefix) {
+			suffix := strings.TrimPrefix(op.rel, oldRel)
+			op.rel = newRel + suffix
+		}
+	}
+	s.mu.Unlock()
 	return nil, 0, false
 }
 
 func (s *fuseServer) doLink(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	oldRel := ""
+	if ok && len(in) >= 8 {
+		oldID := binary.LittleEndian.Uint64(in[0:8])
+		oldRel, ok = s.nodeRelLocked(oldID)
+	}
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
 	if len(in) < 8 {
 		return nil, fuseErrInval, false
 	}
-	oldID := binary.LittleEndian.Uint64(in[0:8])
-	oldNode, ok := s.nodeLocked(oldID)
-	if !ok {
-		return nil, fuseErrNoEnt, false
-	}
 	name := cstring(in[8:])
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
-	oldParentFD, oldBase, err := s.rootDir.openParent(oldNode.rel)
+	oldParentFD, oldBase, err := s.rootDir.openParent(oldRel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
@@ -775,14 +1072,24 @@ func (s *fuseServer) doLink(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
+	s.mu.Lock()
+	id, ierr := s.internLocked(rel, true)
+	s.mu.Unlock()
+	if ierr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	return fuseEntryOut(id, fuseStatOf(st)), 0, false
 }
 
-func (s *fuseServer) allocOpenLocked(rel string, file *os.File, isDir bool) uint64 {
+func (s *fuseServer) allocOpenLocked(rel string, file *os.File, isDir bool, st confinedStat) uint64 {
 	fh := s.nextFH
 	s.nextFH++
-	s.opens[fh] = &fuseOpen{file: file, rel: rel, isDir: isDir}
+	op := &fuseOpen{file: file, rel: rel, isDir: isDir}
+	if isDir {
+		op.dirIno = st.Ino
+		op.dirDev = st.Dev
+	}
+	s.opens[fh] = op
 	return fh
 }
 
@@ -796,27 +1103,59 @@ func (s *fuseServer) openCapReachedLocked() bool {
 	return len(s.opens) >= limit
 }
 
+// fuseOpenAccessMode extracts the access mode (O_RDONLY/O_WRONLY/O_RDWR) the
+// guest asked for. Values above O_RDWR (O_PATH & friends) are rejected: the
+// share has no use for them and they used to silently turn into O_RDWR.
+func fuseOpenAccessMode(flags uint32) (int, int32) {
+	switch flags & 3 {
+	case 0:
+		return unix.O_RDONLY, 0
+	case 1:
+		return unix.O_WRONLY, 0
+	case 2:
+		return unix.O_RDWR, 0
+	default:
+		return 0, fuseErrInval
+	}
+}
+
+// doOpen opens a file or directory honoring the requested access mode
+// (finding 20). The fd is opened OUTSIDE s.mu; the handle is registered on
+// re-acquiring the lock, re-checking the cap so concurrent opens cannot
+// overshoot it.
 func (s *fuseServer) doOpen(nodeid uint64, isDir bool, in []byte) ([]byte, int32, bool) {
-	n, ok := s.nodeLocked(nodeid)
+	s.mu.Lock()
+	rel, ok := s.nodeRelLocked(nodeid)
+	capReached := s.openCapReachedLocked()
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
 	}
-	if s.openCapReachedLocked() {
+	if capReached {
 		return nil, fuseErrMFile, false
+	}
+	access := unix.O_RDONLY
+	if !isDir {
+		if len(in) < 4 {
+			return nil, fuseErrInval, false
+		}
+		var e int32
+		access, e = fuseOpenAccessMode(binary.LittleEndian.Uint32(in[0:4]))
+		if e != 0 {
+			return nil, e, false
+		}
 	}
 	var fd int
 	var err error
+	var st confinedStat
 	if isDir {
-		fd, err = s.rootDir.openRel(n.rel,
+		fd, err = s.rootDir.openRel(rel,
 			unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, errnoFor(err), false
 		}
 	} else {
-		fd, err = s.rootDir.openRel(n.rel, unix.O_RDWR|unix.O_CLOEXEC, 0)
-		if err != nil {
-			fd, err = s.rootDir.openRel(n.rel, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		}
+		fd, err = s.rootDir.openRel(rel, access|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, errnoFor(err), false
 		}
@@ -825,34 +1164,53 @@ func (s *fuseServer) doOpen(nodeid uint64, isDir bool, in []byte) ([]byte, int32
 			_ = unix.Close(fd)
 			return nil, errnoFor(serr), false
 		}
-		if st.isDir() && !isDir {
+		if st.isDir() {
 			_ = unix.Close(fd)
 			return nil, fuseErrIsDir, false
 		}
 	}
-	f := os.NewFile(uintptr(fd), n.rel)
+	f := os.NewFile(uintptr(fd), rel)
 	if f == nil {
 		_ = unix.Close(fd)
 		return nil, fuseErrIO, false
 	}
-	fh := s.allocOpenLocked(n.rel, f, isDir)
+	s.mu.Lock()
+	if s.openCapReachedLocked() {
+		s.mu.Unlock()
+		_ = f.Close()
+		return nil, fuseErrMFile, false
+	}
+	if isDir {
+		if dst, derr := statFromFD(fd); derr == nil {
+			st = dst
+		}
+	}
+	fh := s.allocOpenLocked(rel, f, isDir, st)
+	s.mu.Unlock()
 	return fuseOpenOut(fh), 0, false
 }
 
 func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) {
-	parent, ok := s.nodeLocked(parentID)
+	s.mu.Lock()
+	parentRelPath, ok := s.nodeRelLocked(parentID)
+	capReached := s.openCapReachedLocked()
+	s.mu.Unlock()
 	if !ok {
 		return nil, fuseErrNoEnt, false
+	}
+	if capReached {
+		return nil, fuseErrMFile, false
 	}
 	if len(in) < 16 {
 		return nil, fuseErrInval, false
 	}
-	if s.openCapReachedLocked() {
-		return nil, fuseErrMFile, false
+	access, e := fuseOpenAccessMode(binary.LittleEndian.Uint32(in[0:4]))
+	if e != 0 {
+		return nil, e, false
 	}
-	mode := binary.LittleEndian.Uint32(in[4:8]) & 07777
+	mode := binary.LittleEndian.Uint32(in[4:8]) & 07777 &^ (fuseSetuidBit | fuseSetgidBit)
 	name := cstring(in[16:])
-	rel, ok2 := childRel(parent.rel, name)
+	rel, ok2 := childRel(parentRelPath, name)
 	if !ok2 {
 		return nil, fuseErrInval, false
 	}
@@ -861,7 +1219,7 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 		return nil, errnoFor(err), false
 	}
 	fd, err := unix.Openat(parentFD, base,
-		unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+		unix.O_CREAT|unix.O_EXCL|access|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
 	_ = unix.Close(parentFD)
 	if err != nil {
 		return nil, errnoFor(err), false
@@ -876,8 +1234,20 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 		_ = f.Close()
 		return nil, errnoFor(err), false
 	}
-	id := s.internLocked(rel)
-	fh := s.allocOpenLocked(rel, f, false)
+	s.mu.Lock()
+	if s.openCapReachedLocked() {
+		s.mu.Unlock()
+		_ = f.Close()
+		return nil, fuseErrMFile, false
+	}
+	id, ierr := s.internLocked(rel, true)
+	if ierr != nil {
+		s.mu.Unlock()
+		_ = f.Close()
+		return nil, fuseErrNoFile, false
+	}
+	fh := s.allocOpenLocked(rel, f, false, st)
+	s.mu.Unlock()
 	entry := fuseEntryOut(id, fuseStatOf(st))
 	return append(entry, fuseOpenOut(fh)...), 0, false
 }
@@ -887,11 +1257,14 @@ func (s *fuseServer) doRelease(in []byte) ([]byte, int32, bool) {
 		return nil, fuseErrInval, false
 	}
 	fh := binary.LittleEndian.Uint64(in[0:8])
-	if op, ok := s.opens[fh]; ok {
-		if op.file != nil {
-			_ = op.file.Close()
-		}
-		delete(s.opens, fh)
+	s.mu.Lock()
+	op, ok := s.opens[fh]
+	delete(s.opens, fh)
+	s.mu.Unlock()
+	if ok && op != nil && op.file != nil {
+		// Closing outside the lock: a blocked file release must not pin
+		// the whole node table (finding 21).
+		_ = op.file.Close()
 	}
 	return nil, 0, false
 }
@@ -906,7 +1279,9 @@ func (s *fuseServer) doRead(in []byte) ([]byte, int32, bool) {
 	if size < 0 || size > 16<<20 {
 		return nil, fuseErrInval, false
 	}
+	s.mu.Lock()
 	op, ok := s.opens[fh]
+	s.mu.Unlock()
 	if !ok || op.isDir || op.file == nil {
 		return nil, fuseErrBadF, false
 	}
@@ -928,7 +1303,9 @@ func (s *fuseServer) doWrite(in []byte) ([]byte, int32, bool) {
 	if size < 0 || 40+size > len(in) {
 		return nil, fuseErrInval, false
 	}
+	s.mu.Lock()
 	op, ok := s.opens[fh]
+	s.mu.Unlock()
 	if !ok || op.isDir || op.file == nil {
 		return nil, fuseErrBadF, false
 	}
@@ -942,6 +1319,30 @@ func (s *fuseServer) doWrite(in []byte) ([]byte, int32, bool) {
 	return out, 0, false
 }
 
+// dirEntLite is one entry ready to encode into a READDIR page: the confined
+// path to intern and the dirent type. Real entries carry the d_type-derived
+// type; synthetic "."/".." are always directories.
+type dirEntLite struct {
+	name     string
+	rel      string
+	fuseType uint32
+}
+
+// doReaddir serves one page of directory entries from the fd pinned at
+// OPENDIR time (finding 21). Pagination is O(page): the fd's stream position
+// carries over between sequential calls (and read-ahead is buffered between
+// pages), so only the entries that fit in the requested byte budget are read
+// — not the whole directory.
+//
+// Offset/cookie semantics: guest-visible positions are 0-based over the
+// sequence [".", "..", <real entries>...]; each record advertises cookie =
+// position+1 as the resume point. Internally the stream is indexed by RAW
+// entry number (real entries only — getdents output, where "." and ".." do
+// not appear); raw r sits at guest position r+2. Offset 0 (first call /
+// restart) or an exact continuation of the last served page streams without
+// a rewind; any other offset rewinds and skips to the requested position
+// (rare: the kernel restarts directory iteration at 0 after invalidation,
+// and honest drivers never seek into the middle).
 func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 	if len(in) < 40 {
 		return nil, fuseErrInval, false
@@ -952,75 +1353,214 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 	if size <= 0 || size > 16<<20 {
 		return nil, fuseErrInval, false
 	}
+	const dirChunkEntries = 1024
+	s.mu.Lock()
 	op, ok := s.opens[fh]
-	if !ok || !op.isDir || op.file == nil {
+	var (
+		opIsDir      bool
+		rel          string
+		dirFD        int
+		dirIno       uint64
+		dirDev       uint64
+		startRaw     int // raw (real-entry) index to start the page at
+		continueFrom bool
+		withSynth    bool // page begins at the very start: emit "." and ".."
+		pending      []rawDirEnt
+	)
+	if ok && op != nil && op.file != nil {
+		opIsDir = op.isDir
+		rel = op.rel
+		dirFD = int(op.file.Fd())
+		dirIno = op.dirIno
+		dirDev = op.dirDev
+		switch {
+		case offset <= 0:
+			startRaw, continueFrom, withSynth = 0, false, true
+		case uint64(offset) == op.dirCookie:
+			// Exact continuation of the last served page (or its
+			// buffered read-ahead): the stream/pending is already
+			// positioned at op.dirIndex.
+			startRaw, continueFrom, withSynth = op.dirIndex, true, false
+		default:
+			// cookie C resumes at guest position C-1 = raw C-3.
+			startRaw, continueFrom, withSynth = offset-3, false, false
+		}
+		pending = op.dirPending
+	}
+	s.mu.Unlock()
+	if !ok || !opIsDir || dirFD < 0 {
 		return nil, fuseErrBadF, false
 	}
-	// Read from the directory fd stored at OPENDIR time. If the guest (or
-	// host) renamed the directory and replaced its path with a symlink, the
-	// fd still refers to the original inode; readdir never re-resolves a path.
-	dirFD := int(op.file.Fd())
-	names, err := readDirNames(dirFD)
+	if startRaw < 0 {
+		startRaw = 0
+	}
+	if !continueFrom {
+		// A restart (offset 0 or a seek into the middle) discards any
+		// buffered read-ahead: the stream is rewound inside readDirPage.
+		pending = nil
+	}
+
+	// Aliasing guard: op.rel must still resolve to the directory the
+	// handle was opened on. If it was replaced (rename away + recreate,
+	// typically host-side), the fd still correctly reads the ORIGINAL
+	// directory — that is the dirfd-pinning guarantee — but paths derived
+	// from op.rel would resolve elsewhere, so the page is served WITHOUT
+	// interning node ids (ino 0 is informational in plain FUSE READDIR).
+	// Renaming the directory through FUSE itself is handled by doRename
+	// re-homing op.rel, so the honest guest path never hits this.
+	st, err := s.rootDir.lstatRel(rel)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
+	internOK := st.Ino == dirIno && st.Dev == dirDev
 
-	type dirEnt struct {
-		name string
-		rel  string
-		st   confinedStat
+	// Stream entries until we have at least enough to fill the requested
+	// byte budget (a record is at least 24 bytes) or the directory ends.
+	// Entries read beyond the encoded page are buffered in op.dirPending
+	// for the next call, so nothing read from the stream is ever lost —
+	// pagination stays O(entries served), never a full rescan.
+	available := append([]rawDirEnt(nil), pending...)
+	needed := size/24 + 2
+	if withSynth {
+		needed -= 2 // "." and ".." come out of the same budget
 	}
-	ents := make([]dirEnt, 0, len(names)+2)
-	if st, serr := statFromFD(dirFD); serr == nil {
-		ents = append(ents, dirEnt{name: ".", rel: op.rel, st: st})
-	}
-	if st, serr := s.rootDir.lstatRel(parentRel(op.rel)); serr == nil {
-		ents = append(ents, dirEnt{name: "..", rel: parentRel(op.rel), st: st})
-	}
-	for _, name := range names {
-		if name == "." || name == ".." {
-			continue
+	streamContinue := continueFrom
+	for len(available) < needed {
+		chunk, cerr := readDirPage(dirFD, startRaw+len(available), streamContinue, dirChunkEntries)
+		// After the first refill the stream is positioned exactly where
+		// it stopped, so further refills always continue.
+		streamContinue = true
+		if len(chunk) == 0 {
+			if cerr != nil && len(available) == 0 && len(pending) == 0 {
+				return nil, errnoFor(cerr), false
+			}
+			break
 		}
-		rel, okc := childRel(op.rel, name)
+		available = append(available, chunk...)
+	}
+
+	entsOut := make([]dirEntLite, 0, len(available)+2)
+	if withSynth {
+		// "." and ".." are synthesized so the guest sees the conventional
+		// directory cursor entries; the parent lookup is confined like
+		// every other path resolution.
+		entsOut = append(entsOut, dirEntLite{name: ".", rel: rel, fuseType: 4})
+		entsOut = append(entsOut, dirEntLite{name: "..", rel: parentRel(rel), fuseType: 4})
+	}
+	for _, e := range available {
+		crel, okc := childRel(rel, e.Name)
 		if !okc {
 			continue
 		}
-		st, serr := statAt(dirFD, name, false)
-		if serr != nil {
-			continue
+		ft := e.FuseType
+		if ft == 0 {
+			// d_type unknown on this filesystem: fall back to a stat.
+			cst, serr := statAt(dirFD, e.Name, false)
+			if serr != nil {
+				// Entry vanished mid-page: skip it; its position slot
+				// disappears, matching POSIX readdir semantics for
+				// concurrent modification.
+				continue
+			}
+			ft = direntType(cst.Mode)
 		}
-		ents = append(ents, dirEnt{name: name, rel: rel, st: st})
+		entsOut = append(entsOut, dirEntLite{name: e.Name, rel: crel, fuseType: ft})
 	}
-	if offset < 0 {
-		offset = 0
+
+	// Guest positions: raw r sits at position r+2; when the page includes
+	// the synthetic prefix, position = index within entsOut (rawBase 0).
+	posBase := startRaw + 2
+	if withSynth {
+		posBase = 0
+	}
+	out, rawEncoded, ferr := s.encodeDirPage(entsOut, posBase, size, internOK)
+	if ferr != 0 {
+		return nil, ferr, false
+	}
+	// Buffer the entries read but not consumed so the next sequential
+	// page continues the stream instead of re-reading (and possibly
+	// losing) them.
+	if rawEncoded < 0 {
+		rawEncoded = 0
+	}
+	nextRaw := startRaw + rawEncoded
+	s.mu.Lock()
+	op.dirIndex = nextRaw
+	op.dirCookie = uint64(nextRaw + 2) // cookie the next sequential page resumes at
+	if rawEncoded < len(available) {
+		op.dirPending = available[rawEncoded:]
+	} else {
+		op.dirPending = nil
+	}
+	s.mu.Unlock()
+	return out, 0, false
+}
+
+// encodeDirPage turns directory entries into FUSE records, bounded by the
+// requested byte size, and returns the number of REAL entries encoded
+// (synthetic "."/".." records do not count against the stream position).
+// posBase is the guest position of ents[0]; for pages with the synthetic
+// prefix that is 0, otherwise raw+2.
+//
+// With internOK the records carry real node ids: each path is interned in
+// the node table WITHOUT a lookup reference (READDIR does not grant lookup
+// refs in the FUSE protocol), so those nodes are evictable under the table
+// cap (finding 19). Without it (stale directory path, see doReaddir) the
+// ino fields are 0 — plain FUSE READDIR inode numbers are informational and
+// the guest cannot operate on them as nodeids.
+func (s *fuseServer) encodeDirPage(ents []dirEntLite, posBase int, size int, internOK bool) ([]byte, int, int32) {
+	ids := make([]uint64, len(ents))
+	if internOK {
+		s.mu.Lock()
+		for i, e := range ents {
+			id, ierr := s.internLocked(e.rel, false)
+			if ierr != nil {
+				// Node table full and nothing forgettable: fail the page
+				// rather than return a truncated-but-successful readdir
+				// whose inode numbers the guest cannot use.
+				s.mu.Unlock()
+				return nil, 0, fuseErrNoFile
+			}
+			ids[i] = id
+		}
+		s.mu.Unlock()
 	}
 	out := make([]byte, 0, size)
-	for i := offset; i < len(ents); i++ {
-		e := ents[i]
-		id := s.internLocked(e.rel)
+	realEncoded := 0
+	for i, e := range ents {
+		pos := posBase + i
 		nameLen := len(e.name)
 		recLen := (24 + nameLen + 7) &^ 7
 		if len(out)+recLen > size {
 			if len(out) == 0 {
-				return nil, fuseErrInval, false
+				return nil, 0, fuseErrInval
 			}
-			break
+			return out, realEncoded, 0
 		}
 		rec := make([]byte, recLen)
-		putU64(rec[0:8], id)
-		putU64(rec[8:16], uint64(i+1))
+		putU64(rec[0:8], ids[i])
+		putU64(rec[8:16], uint64(pos+1))
 		putU32(rec[16:20], uint32(nameLen))
-		putU32(rec[20:24], direntType(e.st.Mode))
+		putU32(rec[20:24], e.fuseType)
 		copy(rec[24:], e.name)
 		out = append(out, rec...)
+		if !(i < 2 && posBase == 0) {
+			// Count only real entries toward the stream position; the
+			// first two records of a posBase-0 page are "." and "..".
+			realEncoded++
+		}
 	}
-	return out, 0, false
+	return out, realEncoded, 0
 }
 
 func (s *fuseServer) doFlush(in []byte) ([]byte, int32, bool) {
 	if len(in) >= 8 {
 		fh := binary.LittleEndian.Uint64(in[0:8])
-		if op, ok := s.opens[fh]; ok && op.file != nil {
+		s.mu.Lock()
+		op, ok := s.opens[fh]
+		s.mu.Unlock()
+		if ok && op.file != nil {
+			// Sync outside the lock (finding 21).
 			_ = op.file.Sync()
 		}
 	}
@@ -1044,6 +1584,18 @@ func (s *fuseServer) doStatfs() []byte {
 	return out
 }
 
+// doDestroy clears the node table when the guest unmounts. Open handles are
+// left to their RELEASEs (the kernel sends them before DESTROY); anything
+// left is closed with the server.
+func (s *fuseServer) doDestroy() []byte {
+	s.mu.Lock()
+	s.nodes = map[uint64]*fuseNode{1: {id: 1, rel: "", refs: 1}}
+	s.paths = map[string]uint64{"": 1}
+	s.evictables = nil
+	s.mu.Unlock()
+	return nil
+}
+
 // --- encode helpers -------------------------------------------------------
 
 func fuseOutHeader(unique uint64, errno int32, body []byte) []byte {
@@ -1057,22 +1609,30 @@ func fuseOutHeader(unique uint64, errno int32, body []byte) []byte {
 
 func fillFuseAttr(dst []byte, nodeid uint64, fi fuseStat) {
 	clear(dst[:fuseAttrLen])
-	mode := uint32(fi.mode.Perm())
+	// Permission/type bits come from the real host stat: the mode's type
+	// field is reconstructed for the FUSE encoding, and the permission
+	// bits (including setuid/setgid/sticky, which os.FileMode's Perm()
+	// drops) are reported verbatim so the guest's kernel-side
+	// default_permissions checks run against the truth.
+	perm := fi.rawMode & 07777
+	if fi.rawMode == 0 {
+		perm = uint32(fi.mode.Perm())
+	}
 	switch {
 	case fi.mode.IsDir():
-		mode |= 0040000
+		perm |= 0040000
 	case fi.mode&os.ModeSymlink != 0:
-		mode |= 0120000
+		perm |= 0120000
 	case fi.mode&os.ModeNamedPipe != 0:
-		mode |= 0010000
+		perm |= 0010000
 	case fi.mode&os.ModeSocket != 0:
-		mode |= 0140000
+		perm |= 0140000
 	case fi.mode&os.ModeCharDevice != 0:
-		mode |= 0020000
+		perm |= 0020000
 	case fi.mode&os.ModeDevice != 0:
-		mode |= 0060000
+		perm |= 0060000
 	default:
-		mode |= 0100000
+		perm |= 0100000
 	}
 	size := uint64(fi.size)
 	blocks := (size + 511) / 512
@@ -1088,14 +1648,18 @@ func fillFuseAttr(dst []byte, nodeid uint64, fi fuseStat) {
 	putU32(dst[48:52], nsec)
 	putU32(dst[52:56], nsec)
 	putU32(dst[56:60], nsec)
-	putU32(dst[60:64], mode)
+	putU32(dst[60:64], perm)
 	nlink := uint32(1)
 	if fi.mode.IsDir() {
 		nlink = 2
 	}
 	putU32(dst[64:68], nlink)
-	putU32(dst[68:72], 0) // uid
-	putU32(dst[72:76], 0) // gid
+	// Real host uid/gid instead of fabricated 0 (finding 20). Everything
+	// in the share is host-root-owned today, so this matches the old
+	// fabricated values on the boot path while staying truthful for
+	// anything else the operator puts in the share.
+	putU32(dst[68:72], fi.uid)
+	putU32(dst[72:76], fi.gid)
 	putU32(dst[76:80], 0) // rdev
 	putU32(dst[80:84], 4096)
 	putU32(dst[84:88], 0)
@@ -1158,6 +1722,8 @@ func errnoFor(err error) int32 {
 		return fuseErrExist
 	case errors.Is(err, fs.ErrPermission):
 		return fuseErrAcces
+	case errors.Is(err, syscall.EBADF):
+		return fuseErrBadF
 	case errors.Is(err, syscall.EISDIR):
 		return fuseErrIsDir
 	case errors.Is(err, syscall.ENOTDIR):

@@ -3,8 +3,11 @@
 package virtio
 
 import (
+	"encoding/binary"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -102,4 +105,104 @@ func mapOpenFlags(raw uint32) int {
 
 func mkfifoAt(dirfd int, name string, mode uint32) error {
 	return unix.Mknodat(dirfd, name, unix.S_IFIFO|(mode&07777), 0)
+}
+
+// rawDirEnt is one directory entry as delivered by the platform directory
+// stream. FuseType is a FUSE dirent type value (direntType-compatible) or 0
+// when the platform did not provide one and the caller must stat.
+type rawDirEnt struct {
+	Name     string
+	FuseType uint32
+}
+
+// rewindDir resets an open directory stream to its start position.
+func rewindDir(fd int) error {
+	_, err := unix.Seek(fd, 0, unix.SEEK_SET)
+	return err
+}
+
+// getdents64 reads one batch of raw directory entries from fd at its current
+// stream position. x/sys/unix stopped exposing Getdents64, so it is issued as
+// a raw syscall; SYS_GETDENTS64 is 217 on every 64-bit Linux ABI that the
+// VMM supports (same number on amd64 and arm64).
+func getdents64(fd int, buf []byte) (int, error) {
+	n, _, errno := unix.Syscall(unix.SYS_GETDENTS64, uintptr(fd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if errno != 0 {
+		return int(n), errno
+	}
+	return int(n), nil
+}
+
+// readDirPage returns up to maxEntries directory entries of the open
+// directory fd starting at absolute position startIndex (0-based over the
+// directory's entry sequence). The fd's stream position is advanced by
+// exactly the entries returned; the caller buffers any it does not consume.
+//
+// Linux implementation: getdents64 on the fd itself. When continueFrom is
+// true, startIndex is expected to match the fd's current position (the
+// previous READDIR stopped exactly there) and the stream is consumed without
+// rewinding; otherwise the stream is rewound and startIndex entries are
+// skipped. "." and ".." are not returned (the FUSE layer synthesises them).
+func readDirPage(fd int, startIndex int, continueFrom bool, maxEntries int) ([]rawDirEnt, error) {
+	if !continueFrom {
+		if err := rewindDir(fd); err != nil {
+			return nil, err
+		}
+	}
+	skip := startIndex
+	if continueFrom {
+		skip = 0
+	}
+	buf := make([]byte, 32*1024)
+	var out []rawDirEnt
+	for len(out) < maxEntries {
+		n, err := getdents64(fd, buf)
+		if n == 0 {
+			break
+		}
+		if err != nil {
+			return out, err
+		}
+		for off := 0; off < n; {
+			recLen := int(binary.LittleEndian.Uint16(buf[off+16:]))
+			if recLen <= 0 || off+recLen > n {
+				return out, syscall.EIO
+			}
+			nameLen := int(binary.LittleEndian.Uint16(buf[off+18:]))
+			name := string(buf[off+19 : off+19+nameLen])
+			dt := buf[off+19+nameLen]
+			off += recLen
+			if name == "." || name == ".." {
+				continue
+			}
+			if skip > 0 {
+				skip--
+				continue
+			}
+			out = append(out, rawDirEnt{Name: name, FuseType: dtToFuseType(dt)})
+		}
+	}
+	return out, nil
+}
+
+// dtToFuseType maps getdents64 d_type values to FUSE dirent types.
+func dtToFuseType(dt byte) uint32 {
+	switch dt {
+	case unix.DT_DIR:
+		return 4
+	case unix.DT_LNK:
+		return 10
+	case unix.DT_FIFO:
+		return 1
+	case unix.DT_SOCK:
+		return 12
+	case unix.DT_CHR:
+		return 2
+	case unix.DT_BLK:
+		return 6
+	case unix.DT_REG:
+		return 8
+	default:
+		return 0 // DT_UNKNOWN: caller must stat
+	}
 }

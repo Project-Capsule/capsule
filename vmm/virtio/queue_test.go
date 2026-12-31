@@ -13,15 +13,20 @@ const (
 )
 
 func newTestQueue(mem []byte, size uint16) *Queue {
-	return &Queue{
-		MaxSize:   size,
-		Size:      size,
-		Ready:     true,
-		DescAddr:  testDescAddr,
-		AvailAddr: testAvailAddr,
-		UsedAddr:  testUsedAddr,
-		mem:       SliceMemory(mem),
+	q := &Queue{
+		MaxSize: size,
+		mem:     SliceMemory(mem),
 	}
+	q.configureForTest(size, testDescAddr, testAvailAddr, testUsedAddr)
+	return q
+}
+
+// configureQueue is the test equivalent of a driver programming a queue
+// before marking it ready: it takes the queue lock (the fields are
+// lock-protected) and installs size/addresses/indices in one step.
+func configureQueue(q *Queue, size uint16, desc, avail, used uint64) {
+	q.MaxSize = size
+	q.configureForTest(size, desc, avail, used)
 }
 
 func writeDesc(mem []byte, idx uint16, addr uint64, length uint32, flags, next uint16) {
@@ -78,7 +83,7 @@ func TestQueuePopChainAndUsedRing(t *testing.T) {
 	if c, err := q.PopChain(); c != nil || err != nil {
 		t.Fatalf("expected empty queue, got %+v, %v", c, err)
 	}
-	if err := q.PushUsed(0, uint32(len(data))); err != nil {
+	if err := q.PushUsed(chain, uint32(len(data))); err != nil {
 		t.Fatalf("PushUsed: %v", err)
 	}
 	if idx := usedIdx(mem); idx != 1 {
@@ -107,7 +112,7 @@ func TestQueueIndicesWrap(t *testing.T) {
 			if err != nil || chain == nil {
 				t.Fatalf("batch %d chain %d: %+v %v", batch, i, chain, err)
 			}
-			if err := q.PushUsed(chain.Head, 0); err != nil {
+			if err := q.PushUsed(chain, 0); err != nil {
 				t.Fatalf("PushUsed: %v", err)
 			}
 		}

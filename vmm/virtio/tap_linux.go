@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,6 +23,19 @@ const (
 	iffNoPI   = 0x1000
 )
 
+// tapWriteMaxWait bounds how long WriteFrame waits for writability before it
+// drops the frame. Without a bound, a guest TX flood against a down/blocking
+// bridge port wedges the net device: the write is retried forever, the net
+// device mutex is held across it (now released — see net.go), RX delivery
+// stops and Close() hangs. Ethernet is lossy; every real backend (qemu,
+// virtio-net, the kernel bridge itself) drops frames when its queue is full,
+// so a bounded wait followed by a drop is the correct, honest behaviour —
+// the drop is surfaced as a normal WriteFrame error.
+const (
+	tapWritePollMs   = 100
+	tapWriteMaxPolls = 2
+)
+
 // ifreq mirrors struct ifreq on Linux (16-byte name + 2-byte flags + padding
 // to 40 bytes). Only the name and flags fields are used by TUNSETIFF.
 type ifreq struct {
@@ -30,11 +44,14 @@ type ifreq struct {
 	pad   [22]byte
 }
 
-// TAP is a Linux TAP frame backend backed by /dev/net/tun. The interface named
-// by OpenTAP must already exist (the runtime adapter creates and bridges it
-// with `ip tuntap add` / `ip link set ... master ... up`); TUNSETIFF attaches
-// this fd to it with IFF_TAP|IFF_NO_PI, so frames are raw Ethernet without a
-// 4-byte packet-info prefix or vnet header.
+// TAP is a Linux TAP frame backend backed by /dev/net/tun.
+//
+// fd lifecycle: the fd is read/written and the closed flag checked under a
+// read lock; Close takes the write lock, which by RW-lock semantics cannot
+// be acquired while any read-lock section is open. Every read-lock section
+// here is a single non-blocking syscall — the bounded poll for writability
+// happens OUTSIDE the lock — so Close always makes progress and never
+// blocks behind a full TAP queue (finding 17).
 type TAP struct {
 	mu     sync.RWMutex
 	fd     int
@@ -63,6 +80,11 @@ func OpenTAP(name string) (*TAP, error) {
 
 // ReadFrame reads one raw Ethernet frame. It polls with short timeouts so a
 // concurrent Close can unblock it promptly.
+//
+// POLLERR/POLLHUP are honoured instead of ignored: an erroring tun fd would
+// otherwise produce a tight read/poll spin at full CPU. On error the loop
+// returns an error once and lets the caller (the net read loop) surface it
+// and stop the device's RX path.
 func (t *TAP) ReadFrame(buf []byte) (int, error) {
 	for {
 		t.mu.RLock()
@@ -71,38 +93,56 @@ func (t *TAP) ReadFrame(buf []byte) (int, error) {
 			return 0, io.EOF
 		}
 		n, err := unix.Read(t.fd, buf)
+		t.mu.RUnlock()
 		if err == nil {
-			t.mu.RUnlock()
 			if n == 0 {
 				continue
 			}
 			return n, nil
 		}
 		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
-			t.mu.RUnlock()
 			if t.closed.Load() {
 				return 0, io.EOF
 			}
 			return 0, err
 		}
-		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-			pfd := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}}
-			_, perr := unix.Poll(pfd, 100)
-			if perr != nil && !errors.Is(perr, unix.EINTR) {
-				t.mu.RUnlock()
-				if t.closed.Load() {
-					return 0, io.EOF
-				}
-				return 0, perr
-			}
+		if errors.Is(err, unix.EINTR) {
+			continue
 		}
+		// EAGAIN: poll outside any lock so Close is never queued behind it.
+		if t.closed.Load() {
+			return 0, io.EOF
+		}
+		t.mu.RLock()
+		fd := t.fd
 		t.mu.RUnlock()
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		revents, perr := pollIgnoreEINTR(pfd, 100)
+		if perr != nil {
+			if t.closed.Load() {
+				return 0, io.EOF
+			}
+			return 0, perr
+		}
+		if revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			if t.closed.Load() {
+				return 0, io.EOF
+			}
+			return 0, fmt.Errorf("tun fd poll error: revents=%#x", revents)
+		}
 	}
 }
 
-// WriteFrame writes one raw Ethernet frame to the TAP. On a full TAP queue
-// it briefly polls for writability.
+// WriteFrame writes one raw Ethernet frame to the TAP.
+//
+// EAGAIN policy (finding 17): poll POLLOUT with a bounded total wait
+// (tapWriteMaxPolls × tapWritePollMs), then drop the frame and return an
+// error. The caller (the net TX path) completes the descriptor regardless —
+// a guest cannot wedge the device by filling the host TAP queue.
+//
+// POLLERR/POLLHUP fail immediately instead of spinning on a dead fd.
 func (t *TAP) WriteFrame(frame []byte) error {
+	polls := 0
 	for {
 		t.mu.RLock()
 		if t.closed.Load() {
@@ -110,21 +150,39 @@ func (t *TAP) WriteFrame(frame []byte) error {
 			return io.ErrClosedPipe
 		}
 		_, err := unix.Write(t.fd, frame)
+		t.mu.RUnlock()
 		if err == nil {
-			t.mu.RUnlock()
 			return nil
 		}
-		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-			pfd := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLOUT}}
-			_, _ = unix.Poll(pfd, 100)
-			t.mu.RUnlock()
-			continue
-		}
 		if errors.Is(err, unix.EINTR) {
-			t.mu.RUnlock()
 			continue
 		}
-		t.mu.RUnlock()
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			if polls >= tapWriteMaxPolls {
+				// Deliberate, bounded drop (documented above): the frame
+				// is discarded, the TX chain still completes.
+				slog.Debug("virtio-net: TAP queue full, dropping TX frame",
+					"len", len(frame), "waited_ms", polls*tapWritePollMs)
+				return fmt.Errorf("tap write: queue full after %d ms, frame dropped (%w)",
+					polls*tapWritePollMs, unix.EAGAIN)
+			}
+			polls++
+			if t.closed.Load() {
+				return io.ErrClosedPipe
+			}
+			t.mu.RLock()
+			fd := t.fd
+			t.mu.RUnlock()
+			pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			revents, perr := pollIgnoreEINTR(pfd, tapWritePollMs)
+			if perr != nil {
+				return perr
+			}
+			if revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+				return fmt.Errorf("tun fd poll error: revents=%#x", revents)
+			}
+			continue
+		}
 		if t.closed.Load() {
 			return io.ErrClosedPipe
 		}
@@ -132,14 +190,32 @@ func (t *TAP) WriteFrame(frame []byte) error {
 	}
 }
 
+// pollIgnoreEINTR polls pfd for timeoutMs and returns revents. EINTR restarts
+// the poll, but each retry re-checks t.closed at the call site loop so Close
+// still wins. The bounded retry keeps the total wait under control.
+func pollIgnoreEINTR(pfd []unix.PollFd, timeoutMs int) (uint16, error) {
+	for i := 0; i < 8; i++ {
+		revents, err := unix.Poll(pfd, timeoutMs)
+		if err == nil {
+			return uint16(revents), nil
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return 0, err
+		}
+	}
+	return 0, errors.New("poll: repeatedly interrupted")
+}
+
 // Close marks the TAP closed and closes the tun fd once no operation is in
 // flight.
+//
+// The write lock here can only wait for one in-flight read/write syscall —
+// polls happen outside the read lock — so Close is never blocked behind a
+// full TAP queue or a spinning reader (finding 17).
 func (t *TAP) Close() error {
+	t.closed.Store(true)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed.Swap(true) {
-		return nil
-	}
 	if t.fd >= 0 {
 		err := unix.Close(t.fd)
 		t.fd = -1

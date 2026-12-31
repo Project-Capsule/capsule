@@ -144,3 +144,63 @@ func mapOpenFlags(raw uint32) int {
 func mkfifoAt(dirfd int, name string, mode uint32) error {
 	return syscall.ENOSYS
 }
+
+// rawDirEnt is one directory entry as delivered by the platform directory
+// stream. FuseType is a FUSE dirent type value (direntType-compatible) or 0
+// when the platform did not provide one and the caller must stat.
+type rawDirEnt struct {
+	Name     string
+	FuseType uint32
+}
+
+// rewindDir resets an open directory stream to its start position.
+func rewindDir(fd int) error {
+	f := os.NewFile(uintptr(fd), "dir")
+	if f == nil {
+		return syscall.EBADF
+	}
+	_, err := f.Seek(0, 0)
+	return err
+}
+
+// readDirPage returns up to maxEntries directory entries of the open
+// directory fd starting at absolute position startIndex (0-based over the
+// directory's entry sequence).
+//
+// Non-Linux (host test) implementation: dup the fd, read the whole directory
+// in one pass and slice out the requested window. This is O(n) per call and
+// is only used for unit tests on darwin; the Linux VMM path streams with
+// getdents64 (confine_linux.go) so pagination is O(page). "." and ".." are
+// not returned (the FUSE layer synthesises them).
+func readDirPage(fd int, startIndex int, continueFrom bool, maxEntries int) ([]rawDirEnt, error) {
+	dupFD, err := unix.Dup(fd)
+	if err != nil {
+		return nil, err
+	}
+	unix.CloseOnExec(dupFD)
+	f := os.NewFile(uintptr(dupFD), "dir")
+	if f == nil {
+		_ = unix.Close(dupFD)
+		return nil, syscall.EBADF
+	}
+	defer f.Close()
+	if _, err := f.Seek(0, 0); err != nil {
+		return nil, err
+	}
+	des, err := f.ReadDir(-1)
+	if err != nil && len(des) == 0 {
+		return nil, err
+	}
+	var out []rawDirEnt
+	pos := 0
+	for _, de := range des {
+		if de.Name() == "." || de.Name() == ".." {
+			continue
+		}
+		if pos >= startIndex && pos-startIndex < maxEntries {
+			out = append(out, rawDirEnt{Name: de.Name(), FuseType: direntType(de.Type())})
+		}
+		pos++
+	}
+	return out, nil
+}

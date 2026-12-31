@@ -1,22 +1,24 @@
-// Package virtio implements the parts of the virtio device model used by the
-// in-process VMM: the virtio-mmio transport, split virtqueues, and virtio
-// block/net/vsock/9p devices plus the non-virtio 16550 UART used for the
-// guest serial console.
-//
-// The package is pure Go and has no dependency on the KVM layer or the VMM
-// machine: devices talk to guest memory through the Memory interface and
-// raise interrupts through a callback installed by the transport. This keeps
-// it unit-testable on any host and suitable for extraction.
 package virtio
 
 import "fmt"
 
 // Memory abstracts guest physical memory access for virtio devices.
+//
+// Validate exists so a device can prove a descriptor range is real guest RAM
+// before it allocates or does any I/O for it (audit finding 15). Without it a
+// descriptor advertising Len=64 MiB at an invalid address forces callers to
+// allocate first and fail later, per doorbell, in parallel across devices and
+// vCPUs.
 type Memory interface {
 	// Read copies len(p) bytes starting at guest physical address addr.
 	Read(addr uint64, p []byte) error
 	// Write copies p to guest physical address addr.
 	Write(addr uint64, p []byte) error
+	// Validate reports whether the range [addr, addr+length) is entirely
+	// accessible guest memory. It allocates nothing and copies nothing, so
+	// callers can use it as a pre-flight check before allocating buffers
+	// sized by guest-supplied lengths.
+	Validate(addr uint64, length uint64) error
 }
 
 // SliceMemory is a flat Memory backed by a byte slice, useful for tests and
@@ -44,5 +46,16 @@ func (m SliceMemory) Write(addr uint64, p []byte) error {
 		return fmt.Errorf("guest write [%#x, %#x) outside memory (%d bytes)", addr, end, len(m))
 	}
 	copy(m[addr:end], p)
+	return nil
+}
+
+func (m SliceMemory) Validate(addr uint64, length uint64) error {
+	if length == 0 {
+		return nil
+	}
+	end := addr + length
+	if end < addr || end > uint64(len(m)) {
+		return fmt.Errorf("guest range [%#x, %#x) outside memory (%d bytes)", addr, end, len(m))
+	}
 	return nil
 }

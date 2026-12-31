@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"sync"
@@ -264,7 +265,7 @@ func (d *VsockDevice) flushRxLocked() bool {
 			break
 		}
 		if err != nil {
-			_ = d.rx.PushUsed(chain.Head, 0)
+			_ = d.rx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -272,7 +273,7 @@ func (d *VsockDevice) flushRxLocked() bool {
 		if capBytes < VsockHeaderSize {
 			// Buffer too small for even a header; return it and try the
 			// next one.
-			_ = d.rx.PushUsed(chain.Head, 0)
+			_ = d.rx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -294,11 +295,11 @@ func (d *VsockDevice) flushRxLocked() bool {
 		copy(buf, eh[:])
 		copy(buf[VsockHeaderSize:], payload)
 		if werr := chain.WriteWritable(d.mem, buf); werr != nil {
-			_ = d.rx.PushUsed(chain.Head, 0)
+			_ = d.rx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
-		if perr := d.rx.PushUsed(chain.Head, uint32(len(buf))); perr != nil {
+		if perr := d.rx.PushUsed(chain, uint32(len(buf))); perr != nil {
 			break
 		}
 		if len(payload) == len(pkt.payload) {
@@ -329,23 +330,29 @@ func (d *VsockDevice) flushRxLocked() bool {
 	return usedAny
 }
 
-// Notify processes a guest kick on RX (0), TX (1) or event (2) queues.
+// Notify processes a guest kick on RX (0), TX (1) or event (2) queues. The
+// IRQ is raised after releasing the device mutex (see the lock-ordering
+// comment in queue.go).
 func (d *VsockDevice) Notify(q int) {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return
 	}
+	var used bool
 	switch q {
 	case 0:
-		d.flushAndRaiseLocked()
+		used = d.flushRxLocked()
 	case 1:
-		d.processTxLocked()
+		used = d.processTxLocked()
 	}
 	d.mu.Unlock()
+	if used && d.irq != nil {
+		d.irq()
+	}
 }
 
-func (d *VsockDevice) processTxLocked() {
+func (d *VsockDevice) processTxLocked() bool {
 	usedAny := false
 	var replies []*vsockOutPacket
 	limit := int(d.tx.SizeSnapshot())
@@ -355,7 +362,7 @@ func (d *VsockDevice) processTxLocked() {
 			break
 		}
 		if err != nil {
-			_ = d.tx.PushUsed(chain.Head, 0)
+			_ = d.tx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -365,13 +372,13 @@ func (d *VsockDevice) processTxLocked() {
 		// ReadAll-ing guest-controlled sizes.
 		total := chain.ReadableLen()
 		if total < VsockHeaderSize || total > uint64(VsockHeaderSize+VsockMaxPayload) {
-			_ = d.tx.PushUsed(chain.Head, 0)
+			_ = d.tx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
 		hdrBuf, herr := chain.ReadOutPrefix(d.mem, VsockHeaderSize)
 		if herr != nil || len(hdrBuf) < VsockHeaderSize {
-			_ = d.tx.PushUsed(chain.Head, 0)
+			_ = d.tx.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -386,7 +393,7 @@ func (d *VsockDevice) processTxLocked() {
 				replies = append(replies, d.handleGuestPacketLocked(hdr, payload)...)
 			}
 		}
-		_ = d.tx.PushUsed(chain.Head, 0)
+		_ = d.tx.PushUsed(chain, 0)
 		usedAny = true
 	}
 	enqueued := false
@@ -396,8 +403,9 @@ func (d *VsockDevice) processTxLocked() {
 		}
 	}
 	if usedAny || enqueued {
-		d.flushAndRaiseLocked()
+		d.flushRxLocked()
 	}
+	return usedAny || enqueued
 }
 
 func (d *VsockDevice) makePacketLocked(srcPort, dstPort uint32, op uint16, flags uint32, payload []byte) *vsockOutPacket {
@@ -440,6 +448,17 @@ func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) [
 	if hdr.Type != VsockTypeStream {
 		return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
 	}
+	probeDbg("handle hdr: src=%d dst=%d sport=%d dport=%d op=%d fwd=%d", hdr.SrcCID, hdr.DstCID, hdr.SrcPort, hdr.DstPort, hdr.Op, hdr.FwdCnt)
+	// CID validation: a guest packet must originate at the guest CID and be
+	// addressed to the host CID. Anything else is either forged routing
+	// metadata or an attempt to reach another CID space (guest, or the
+	// host/guest CID 2 used for host-loopback forwarding we do not expose).
+	// Such packets are dropped silently — they are not addressed to this
+	// device, so answering (even with RST) would only confirm existence to
+	// a forger.
+	if hdr.SrcCID != d.cid || hdr.DstCID != VsockHostCID {
+		return nil
+	}
 	if hdr.Op == VsockOpRequest {
 		// We do not expose host-side listeners; refuse new guest-initiated
 		// connections.
@@ -451,6 +470,16 @@ func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) [
 			return nil
 		}
 		return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
+	}
+	// Source-port validation: packets for an established connection must
+	// come from the guest port the connection was dialled to. A packet from
+	// any other guest port is a different guest socket trying to inject
+	// data/RST/credit into this connection (guest-internal isolation,
+	// audit low-sev group). Drop it without touching the real connection;
+	// do not even RST — the packet's claimed source may be a legitimate
+	// socket that merely shares the port number space.
+	if hdr.SrcPort != conn.guestPort {
+		return nil
 	}
 	if hdr.Op != VsockOpRst && hdr.Op != VsockOpInvalid {
 		// The guest's fwd_cnt is the number of host->guest bytes it has
@@ -486,6 +515,13 @@ func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) [
 	case VsockOpRW:
 		if conn.state != vsockEstablished {
 			return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
+		}
+		if conn.peerClosedTx {
+			// The guest promised (SHUTDOWN with Send flag) to send no more
+			// data. Continuing to send RW is a protocol violation: fail the
+			// connection so the host side sees an error instead of data
+			// arriving after a promised EOF.
+			return d.abortConnLocked(conn, ErrVsockProtocol, hdr)
 		}
 		// Enforce the receive credit we advertised (buf_alloc - inflight,
 		// with inflight computed in modulo-2^32 arithmetic). A guest that
@@ -621,6 +657,16 @@ func (d *VsockDevice) Dial(ctx context.Context, port uint32) (net.Conn, error) {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
+			// Tell the guest the connection attempt is dead so it does not
+			// hold the port open waiting for a RESPONSE until its own
+			// timeout (finding: dial timeout left a silent zombie on the
+			// guest side).
+			if !d.closed {
+				rst := d.makePacketLocked(localPort, port, VsockOpRst, 0, nil)
+				if d.enqueuePendingRxLocked(rst) {
+					d.flushAndRaiseLocked()
+				}
+			}
 			d.mu.Unlock()
 			return nil, err
 		}
@@ -944,3 +990,5 @@ func (c *VsockConn) Close() error {
 
 var _ net.Conn = (*VsockConn)(nil)
 var _ Device = (*VsockDevice)(nil)
+
+func probeDbg(format string, args ...any) { log.Printf("PROBE "+format, args...) }

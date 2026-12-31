@@ -2,8 +2,6 @@ package virtio
 
 import (
 	"encoding/binary"
-	"runtime"
-	"sync"
 	"testing"
 )
 
@@ -74,66 +72,6 @@ func TestQueueMalformedAvailDelta(t *testing.T) {
 	}
 }
 
-func TestQueueConcurrentConfigWrites(t *testing.T) {
-	mem := make([]byte, 0x10000)
-	q := NewQueue(256, SliceMemory(mem))
-	q.Size = 8
-	q.Ready = true
-	q.DescAddr = testDescAddr
-	q.AvailAddr = testAvailAddr
-	q.UsedAddr = testUsedAddr
-	writeDesc(mem, 0, testDataAddr, 1, 0, 0)
-	setAvail(mem, 1, 0)
-
-	dev := &dummyDevice{id: DeviceIDBlk, features: FeatureVersion1, queues: []*Queue{q}}
-	tr := NewTransport(dev, func() {})
-
-	var wg sync.WaitGroup
-	stop := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			for i := 0; i < 64; i++ {
-				// Hammer QueueNum 256<->0, QueueReady and Status toggles while
-				// the device path is popping/pushing the same queue.
-				tr.Write(mmioQueueSel, u32le(0))
-				tr.Write(mmioQueueNum, u32le(256))
-				tr.Write(mmioQueueNum, u32le(0))
-				tr.Write(mmioQueueReady, u32le(1))
-				tr.Write(mmioStatus, u32le(0))
-				tr.Write(mmioQueueNum, u32le(256))
-				tr.Write(mmioQueueDescLow, u32le(testDescAddr))
-				tr.Write(mmioQueueDescHigh, u32le(0))
-				tr.Write(mmioQueueDriverLow, u32le(testAvailAddr))
-				tr.Write(mmioQueueDriverHigh, u32le(0))
-				tr.Write(mmioQueueDeviceLow, u32le(testUsedAddr))
-				tr.Write(mmioQueueDeviceHigh, u32le(0))
-				tr.Write(mmioStatus, u32le(0x0f))
-				tr.Write(mmioQueueReady, u32le(1))
-				tr.Write(mmioInterruptACK, u32le(1))
-			}
-		}
-	}()
-
-	doneReader := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer close(doneReader)
-		for i := 0; i < 5000; i++ {
-			if chain, err := q.PopChain(); chain != nil && err == nil {
-				_ = q.PushUsed(chain.Head, 0)
-			}
-			runtime.Gosched()
-		}
-	}()
-	<-doneReader
-	close(stop)
-	wg.Wait()
-}
+// TestQueueConcurrentConfigWrites lives in mmio_state_test.go now: it
+// exercises the full transport/queue lock discipline (finding 4) with the
+// spec-compliant MMIO sequence.

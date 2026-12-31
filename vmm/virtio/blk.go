@@ -125,13 +125,17 @@ func (b *BlockDevice) Close() error {
 	return nil
 }
 
+// Notify processes a block request chain. The IRQ is raised after releasing
+// the device mutex (see the lock-ordering comment in queue.go): the callback
+// enters the transport lock and can block on a KVM ioctl, and must never be
+// invoked while the device mutex serializes other work.
 func (b *BlockDevice) Notify(q int) {
 	if q != 0 {
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return
 	}
 	usedAny := false
@@ -142,11 +146,12 @@ func (b *BlockDevice) Notify(q int) {
 			break
 		}
 		usedLen := b.handleChain(chain, err)
-		if perr := b.queue.PushUsed(chain.Head, usedLen); perr != nil {
+		if perr := b.queue.PushUsed(chain, usedLen); perr != nil {
 			break
 		}
 		usedAny = true
 	}
+	b.mu.Unlock()
 	if usedAny && b.irq != nil {
 		b.irq()
 	}
@@ -189,6 +194,12 @@ func (b *BlockDevice) handleChain(chain *Chain, chainErr error) uint32 {
 	case blkReqIn:
 		readLen := inCap - 1
 		if readLen > blkMaxRequestBytes || offset > b.size || readLen > b.size-offset {
+			return writeStatus(blkStatusIOErr)
+		}
+		// Prove the whole destination range is real guest memory before
+		// reading a byte from the disk, so an invalid descriptor cannot
+		// trigger disk I/O that fails halfway through the DMA.
+		if verr := chain.validateRanges(b.mem, true, false); verr != nil {
 			return writeStatus(blkStatusIOErr)
 		}
 		// Stream the read in bounded chunks descriptor-by-descriptor rather

@@ -91,10 +91,22 @@ func (g *guestMemory) Write(addr uint64, p []byte) error {
 	return nil
 }
 
+// Validate reports whether [addr, addr+length) is accessible guest RAM,
+// without copying anything. Devices use it as a pre-flight check before
+// allocating buffers sized by guest-supplied descriptor lengths
+// (virtio.Memory; finding 15).
+func (g *guestMemory) Validate(addr uint64, length uint64) error {
+	_, err := g.hostOffset(addr, length)
+	return err
+}
+
 type vcpuHandle struct {
 	k   *kvm.VCPU
 	id  int
 	tid atomic.Int32
+	// idleRounds counts consecutive ExitHLT/ExitIntr exits with no
+	// intervening work, driving the host-CPU backoff in vcpuIdleBackoff.
+	idleRounds int
 }
 
 type mmioDevice struct {
@@ -558,6 +570,15 @@ func (m *Machine) runVCPU(v *vcpuHandle) {
 		}
 		switch reason := v.k.ExitReason(); reason {
 		case kvm.ExitHLT, kvm.ExitIntr:
+			// A guest that hlt/spins with interrupts masked surfaces these
+			// exits in a tight loop; continue immediately for responsiveness,
+			// but back off so one misbehaving guest cannot pin a host core
+			// at 100% (audit low-sev ExitHLT/ExitIntr spin). The backoff is
+			// deliberately conservative: the first rounds are pure continues
+			// so interrupt-driven wakeups stay latency-free. Any non-idle
+			// exit resets the consecutive counter below.
+			v.idleRounds++
+			vcpuIdleBackoff(v.idleRounds)
 			continue
 		case kvm.ExitIO:
 			if err := m.handleIO(v.k); err != nil {
@@ -584,6 +605,7 @@ func (m *Machine) runVCPU(v *vcpuHandle) {
 			m.requestStop(fmt.Errorf("vmm: unexpected KVM exit reason %d", reason))
 			return
 		}
+		v.idleRounds = 0
 	}
 }
 

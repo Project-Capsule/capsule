@@ -93,10 +93,24 @@ func TestTransportRegistersAndQueueSetup(t *testing.T) {
 		t.Fatalf("config write not delivered")
 	}
 
-	// Queue configuration.
+	// Queue configuration. Per the virtio state machine the driver writes
+	// ACK, DRIVER and FEATURES_OK before touching the queues, configures
+	// them, then sets DRIVER_OK (which activates the device).
 	writeReg(mmioQueueSel, 0)
 	if got := readReg(mmioQueueNumMax); got != 64 {
 		t.Fatalf("QueueNumMax = %d", got)
+	}
+	// Queue config before FEATURES_OK is rejected.
+	writeReg(mmioQueueNum, 8)
+	writeReg(mmioQueueReady, 1)
+	if got := readReg(mmioQueueReady); got != 0 {
+		t.Fatalf("QueueReady accepted before FEATURES_OK")
+	}
+	writeReg(mmioStatus, 0x01)
+	writeReg(mmioStatus, 0x03)
+	writeReg(mmioStatus, 0x0b)
+	if dev.activated != 0 {
+		t.Fatalf("activated too early")
 	}
 	writeReg(mmioQueueNum, 8)
 	writeReg(mmioQueueDescLow, 0x1000)
@@ -112,21 +126,25 @@ func TestTransportRegistersAndQueueSetup(t *testing.T) {
 	if got := readReg(mmioQueueReady); got != 1 {
 		t.Fatalf("QueueReady = %d", got)
 	}
-	q := dev.queues[0]
-	if q.DescAddr != 0x100001000 || q.AvailAddr != 0x200002000 || q.UsedAddr != 0x300003000 {
-		t.Fatalf("queue addresses = %#x %#x %#x", q.DescAddr, q.AvailAddr, q.UsedAddr)
+	// Config writes while the queue is Ready are ignored.
+	writeReg(mmioQueueNum, 16)
+	if got := readReg(mmioQueueNum); got != 8 {
+		t.Fatalf("QueueNum mutated while Ready: %d", got)
 	}
-
-	// Status ACK|DRIVER|FEATURES_OK|DRIVER_OK activates once.
-	writeReg(mmioStatus, 0x01)
-	writeReg(mmioStatus, 0x03)
-	writeReg(mmioStatus, 0x0b)
-	if dev.activated != 0 {
-		t.Fatalf("activated too early")
+	writeReg(mmioQueueDescLow, 0x2000)
+	if desc, _, _ := dev.queues[0].AddrsSnapshot(); desc != 0x100001000 {
+		t.Fatalf("DescAddr mutated while Ready: %#x", desc)
 	}
 	writeReg(mmioStatus, 0x0f)
 	if dev.activated != 1 {
 		t.Fatalf("activated = %d, want 1", dev.activated)
+	}
+	// Queue config after activation (DRIVER_OK) is rejected.
+	writeReg(mmioQueueReady, 0)
+	writeReg(mmioQueueNum, 16)
+	writeReg(mmioQueueReady, 1)
+	if got := readReg(mmioQueueNum); got != 8 {
+		t.Fatalf("QueueNum reconfigured after DRIVER_OK: %d", got)
 	}
 
 	// Queue notify reaches the device by queue index.
@@ -141,8 +159,8 @@ func TestTransportRegistersAndQueueSetup(t *testing.T) {
 	}
 	// Invalid queue size is rejected.
 	writeReg(mmioQueueNum, 100)
-	if q.Size != 8 {
-		t.Fatalf("oversized QueueNum accepted: %d", q.Size)
+	if got := dev.queues[0].SizeSnapshot(); got != 8 {
+		t.Fatalf("oversized QueueNum accepted: %d", got)
 	}
 
 	// Interrupt status set by device Raise, cleared by InterruptACK.

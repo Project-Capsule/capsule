@@ -111,13 +111,13 @@ func (d *VirtioFSDevice) Notify(q int) {
 			break
 		}
 		if err != nil {
-			_ = queue.PushUsed(chain.Head, 0)
+			_ = queue.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
 		out, rerr := chain.ReadOut(d.mem)
 		if rerr != nil {
-			_ = queue.PushUsed(chain.Head, 0)
+			_ = queue.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -125,7 +125,7 @@ func (d *VirtioFSDevice) Notify(q int) {
 		if resp == nil {
 			// Requests without FR_ISREPLY (FORGET/INTERRUPT) or malformed
 			// requests: return the descriptor with zero used length.
-			_ = queue.PushUsed(chain.Head, 0)
+			_ = queue.PushUsed(chain, 0)
 			usedAny = true
 			continue
 		}
@@ -135,7 +135,7 @@ func (d *VirtioFSDevice) Notify(q int) {
 				usedLen = uint32(len(resp))
 			}
 		}
-		_ = queue.PushUsed(chain.Head, usedLen)
+		_ = queue.PushUsed(chain, usedLen)
 		usedAny = true
 	}
 	if usedAny && d.irq != nil {
