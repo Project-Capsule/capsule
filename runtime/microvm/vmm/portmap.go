@@ -12,11 +12,13 @@ import (
 	capsulev1 "github.com/geekgonecrazy/capsule/models/capsule/v1"
 )
 
-// Port mapping for VMs works via iptables DNAT + FORWARD rules that
-// route <hostPort> on the capsule to <containerPort> on the VM's bridge
-// IP. Each rule is tagged with an iptables comment "capsule-vm:<workload>"
-// so teardown can find + remove them by name, even after a capsuled
-// restart when we have no in-memory record of what was installed.
+// Port mapping for VMs works via iptables DNAT (PREROUTING + OUTPUT
+// hairpin) + POSTROUTING masquerade for loopback-sourced traffic +
+// FORWARD rules that route <hostPort> on the capsule to
+// <containerPort> on the VM's bridge IP. Each rule is tagged with an
+// iptables comment "capsule-vm:<workload>" so teardown can find +
+// remove them by name, even after a capsuled restart when we have no
+// in-memory record of what was installed.
 //
 // This mirrors what CNI's portmap plugin does for containers, except
 // we apply it ourselves because VMs don't go through CNI.
@@ -62,6 +64,27 @@ func applyPortMappings(workload, guestIP string, ports []*capsulev1.PortMapping)
 			return fmt.Errorf("dnat output: %w", err)
 		}
 
+		// Hairpin leg: a locally-originated connection (OUTPUT DNAT
+		// above) leaves the capsule with source 127.0.0.1 still set —
+		// the guest kernel drops that as a martian (127/8 is scope
+		// host) and replies to 127.0.0.1 would route to the guest's own
+		// loopback, so the connection hangs. Masquerade just the
+		// loopback-sourced forwarded packets to the bridge IP (the same
+		// trick CNI's portmap plugin does with SETMARK+MASQ) so the
+		// guest sees the bridge gateway as the peer and conntrack
+		// untranslates the reply back to 127.0.0.1. Traffic arriving
+		// from outside (PREROUTING leg) keeps its real source.
+		if err := addIptablesRule("nat", "POSTROUTING", []string{
+			"-s", "127.0.0.1",
+			"-p", proto,
+			"-d", guestIP,
+			"--dport", fmt.Sprintf("%d", ctr),
+			"-j", "MASQUERADE",
+			"-m", "comment", "--comment", comment,
+		}); err != nil {
+			return fmt.Errorf("hairpin masquerade postrouting: %w", err)
+		}
+
 		// Allow the forwarded traffic through the FORWARD chain in case
 		// the capsule's default policy is DROP.
 		if err := addIptablesRule("filter", "FORWARD", []string{
@@ -86,6 +109,7 @@ func teardownPortMappings(workload string) {
 	for _, spec := range []struct{ table, chain string }{
 		{"nat", "PREROUTING"},
 		{"nat", "OUTPUT"},
+		{"nat", "POSTROUTING"},
 		{"filter", "FORWARD"},
 	} {
 		for _, rule := range findRulesWithComment(spec.table, spec.chain, comment) {

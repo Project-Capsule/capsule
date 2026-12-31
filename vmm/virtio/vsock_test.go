@@ -58,6 +58,10 @@ type vsockHarness struct {
 	rxBase, txBase uint64
 	rxConsumed     int
 	txSeq          int
+	// quiet marks packet waits issued from a goroutine that may outlive
+	// the test (hPacketChan's drop assertions): timeouts return instead
+	// of t.Fatalf, which panics the binary after test completion.
+	quiet bool
 }
 
 const (
@@ -117,12 +121,18 @@ func (h *vsockHarness) nextHostPacket() (VsockHeader, []byte) {
 			h.dev.mu.Unlock()
 			hdr, err := DecodeVsockHeader(hdrBytes)
 			if err != nil {
+				if h.quiet {
+					return VsockHeader{}, nil
+				}
 				h.t.Fatal(err)
 			}
 			return hdr, payload
 		}
 		h.dev.mu.Unlock()
 		time.Sleep(time.Millisecond)
+	}
+	if h.quiet {
+		return VsockHeader{}, nil
 	}
 	h.t.Fatalf("timed out waiting for host->guest vsock packet")
 	return VsockHeader{}, nil

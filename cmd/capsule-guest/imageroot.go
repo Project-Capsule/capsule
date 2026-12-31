@@ -129,16 +129,21 @@ func mountAndPivotRootfs(transport string) error {
 	data := "trans=virtio,version=9p2000.L,msize=262144"
 	if transport == "virtiofs" {
 		fstype = "virtiofs"
-		// default_permissions makes the FUSE kernel side enforce
-		// mode/uid/gid against the requesting uid (fs/fuse/inode.c
-		// OPT_DEFAULT_PERMISSIONS). It is a mount option, not an INIT
-		// protocol flag, so the server cannot turn it on itself. The
-		// host server answers truthful host attributes (uid/gid/mode of
-		// the real file), and everything in the share is host-root-owned,
-		// so the boot path (which runs as root in the guest) is unaffected
-		// while non-root guest processes now get real permission checks
-		// instead of an always-allow server.
-		data = "default_permissions"
+		// Kernel-side permission enforcement: the 6.1 kernel family
+		// implies default_permissions on every virtiofs mount —
+		// fs/fuse/virtio_fs.c virtio_fs_fill_super() calls
+		// virtio_fs_ctx_set_defaults() which sets
+		// ctx->default_permissions = 1 unconditionally (allow_other
+		// likewise). There is no mount option to turn it on:
+		// virtio_fs_parse_param() only accepts dax / dax=<enum>, and
+		// mount(2) with data "default_permissions" fails with EINVAL
+		// ("virtiofs: Unknown parameter 'default_permissions'"). The
+		// FUSE server (vmm/virtio/fuse.go) still answers every request
+		// with the truthful host uid/gid/mode of the real file, so the
+		// checks the kernel runs under default_permissions are made
+		// against the truth — non-root guest processes get real
+		// permission checks, root passes as usual.
+		data = ""
 	}
 	if err := syscall.Mount(rootfsShareTag, newRoot, fstype, 0, data); err != nil {
 		return fmt.Errorf("mount %s rootfs %q at %s: %w", fstype, rootfsShareTag, newRoot, err)
@@ -411,6 +416,23 @@ func (a *agent) execImageRoot(cfg *capsulev1.ExecConfig, stream capsulev1.GuestA
 	env = ensurePath(env)
 
 	argv := append([]string(nil), cfg.GetCommand()...)
+	// exec.Command LookPath's argv[0] against capsule-guest's own PATH,
+	// which is empty (pid 1 in the initramfs). Resolve against the exec
+	// env we built instead, falling back to the standard PATH, so
+	// `workload exec vm -- sh -c ...` works like it does for containers.
+	if !strings.Contains(argv[0], "/") {
+		pathEnv := ""
+		for _, e := range env {
+			if k, v, ok := strings.Cut(e, "="); ok && k == "PATH" {
+				pathEnv = v
+				break
+			}
+		}
+		resolved, err := lookPath(argv[0], pathEnv)
+		if err == nil {
+			argv[0] = resolved
+		}
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Dir = "/"

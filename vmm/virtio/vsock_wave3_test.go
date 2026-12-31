@@ -51,6 +51,11 @@ func TestVsockPacketCIDValidation(t *testing.T) {
 func hPacketChan(h *vsockHarness) <-chan VsockHeader {
 	ch := make(chan VsockHeader, 1)
 	go func() {
+		// May still be running when the test has completed; never Fatal.
+		// Sticky: sibling goroutines launched for earlier selects may
+		// outlive this one, so the flag is never cleared on a harness
+		// that has spawned a background wait.
+		h.quiet = true
 		hdr, _ := h.nextHostPacket()
 		ch <- hdr
 	}()
