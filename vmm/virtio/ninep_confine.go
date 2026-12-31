@@ -675,7 +675,7 @@ func (l *confinedP9File) Readdir(offset uint64, count uint32) (p9.Dirents, error
 		if cursor <= offset {
 			continue
 		}
-		st, serr := statAt(dirFD, name, false)
+		st, serr := statAt(dirFD, name)
 		if serr != nil {
 			continue
 		}

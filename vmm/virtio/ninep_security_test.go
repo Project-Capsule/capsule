@@ -737,3 +737,146 @@ func TestNinePOpenFileCapReturnsEMFILE(t *testing.T) {
 		t.Fatalf("Tlopen fid4 after clunk: type=%d err=%v body=%x", rtyp, err, rbody)
 	}
 }
+
+// rgetattrFields parses the fields of an Rgetattr body (after the reply
+// type/tag have been stripped): valid(8) qid(13) mode(4) uid(4) gid(4)
+// nlink(8) rdev(8) size(8) atimesec(8) atimens(8) mtimesec(8) mtimens(8)...
+type rgetattrFields struct {
+	Mode      uint32
+	UID       uint32
+	Size      uint64
+	MTimeSec  uint64
+	MTimeNSec uint64
+}
+
+func parseRgetattr(t *testing.T, rtyp byte, rbody []byte) rgetattrFields {
+	t.Helper()
+	if rtyp == 7 {
+		t.Fatalf("Tgetattr returned Rlerror errno=%d", binary.LittleEndian.Uint32(rbody[0:4]))
+	}
+	if rtyp != 25 { // Rgetattr (DotL message type)
+		t.Fatalf("Tgetattr reply type=%d body=%x", rtyp, rbody)
+	}
+	if len(rbody) < 21+4 {
+		t.Fatalf("short Rgetattr: %d bytes", len(rbody))
+	}
+	return rgetattrFields{
+		Mode:      binary.LittleEndian.Uint32(rbody[21:25]),
+		UID:       binary.LittleEndian.Uint32(rbody[25:29]),
+		Size:      binary.LittleEndian.Uint64(rbody[49:57]),
+		MTimeSec:  binary.LittleEndian.Uint64(rbody[89:97]),
+		MTimeNSec: binary.LittleEndian.Uint64(rbody[97:105]),
+	}
+}
+
+func ninePGetattrPath(t *testing.T, c *p9RawClient, name string) rgetattrFields {
+	t.Helper()
+	rtyp, _, err := c.twalk(t, 1, 2, name)
+	if err != nil || rtyp != 111 {
+		t.Fatalf("walk %s: type=%d err=%v", name, rtyp, err)
+	}
+	body := make([]byte, 12)
+	binary.LittleEndian.PutUint32(body[0:4], 2)      // fid
+	binary.LittleEndian.PutUint64(body[4:12], 0x2ff) // request mask: mode/uid/gid/nlink/rdev/size/atime/mtime/ctime
+	rtyp, rbody, err := c.call(24, body)             // Tgetattr (DotL message type)
+	if err != nil {
+		t.Fatalf("Tgetattr %s: %v", name, err)
+	}
+	f := parseRgetattr(t, rtyp, rbody)
+	// Clunk the walk fid so the test can be re-run per path.
+	if rtyp, rbody, err = c.tclunk(t, 2); err != nil || rtyp != 121 {
+		t.Fatalf("Tclunk after getattr %s: type=%d err=%v body=%x", name, rtyp, err, rbody)
+	}
+	return f
+}
+
+// TestNinePGetattrSymlinkIsLstatOnly pins the follow-up-review residual:
+// getattr on a guest-planted symlink must be lstat of the link itself, never
+// a stat of the host target it points at. Before the confinement backend the
+// stat path resolved the final component with follow semantics, so a share
+// symlink to e.g. /etc/shadow leaked the target's existence, size, mode,
+// uid/gid and mtime through Tgetattr. Contents stay unreadable either way;
+// this test pins the metadata boundary.
+func TestNinePGetattrSymlinkIsLstatOnly(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+
+	// Case 1: absolute link to a sensitive host path outside the share.
+	const shadowPath = "/etc/shadow"
+	shadow := filepath.Join(root, "shadowlink")
+	if err := os.Symlink(shadowPath, shadow); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: link to an existing file with a distinctive mode/mtime. The
+	// target is empty (size 0), chmod 0600 and stamped with a fixed mtime —
+	// none of which may appear in the link's getattr reply.
+	target := filepath.Join(outside, "secret0600")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	distinct := time.Unix(1700000000, 123456789)
+	if err := os.Chtimes(target, distinct, distinct); err != nil {
+		t.Fatal(err)
+	}
+	var hostTarget unix.Stat_t
+	if err := unix.Lstat(target, &hostTarget); err != nil {
+		t.Fatal(err)
+	}
+	var hostShadow unix.Stat_t
+	haveShadowTarget := unix.Lstat(shadowPath, &hostShadow) == nil
+
+	link := filepath.Join(root, "leakme")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	c, stop := startRawNinePServer(t, root)
+	defer stop()
+	c.attach(t, 1)
+
+	for _, tc := range []struct {
+		name   string
+		linkTo string
+	}{
+		{name: "leakme", linkTo: target},
+		{name: "shadowlink", linkTo: shadowPath},
+	} {
+		got := ninePGetattrPath(t, c, tc.name)
+
+		// The reply must describe the symlink itself.
+		if got.Mode&0o170000 != 0o120000 {
+			t.Errorf("%s: getattr mode %o lacks the symlink bit (target stat followed?)", tc.name, got.Mode)
+		}
+		if got.Size != uint64(len(tc.linkTo)) {
+			t.Errorf("%s: getattr size %d, want the link's own target-string length %d", tc.name, got.Size, len(tc.linkTo))
+		}
+
+		// And it must not describe the host target. The target here is a
+		// regular 0600 file with a fixed mtime, so a followed stat would
+		// differ from the link's own stat in every field below.
+		if got.Size == uint64(hostTarget.Size) && got.Mode == uint32(hostTarget.Mode) {
+			t.Errorf("%s: getattr leaked the host target's stat (size/mode match)", tc.name)
+		}
+		if got.MTimeSec == uint64(distinct.Unix()) && got.MTimeNSec == uint64(distinct.Nanosecond()) {
+			t.Errorf("%s: getattr leaked the host target's mtime (%d.%d)", tc.name, got.MTimeSec, got.MTimeNSec)
+		}
+		if tc.linkTo == shadowPath && haveShadowTarget &&
+			got.Size == uint64(hostShadow.Size) && got.Mode == uint32(hostShadow.Mode) {
+			t.Errorf("%s: getattr leaked /etc/shadow's stat", tc.name)
+		}
+	}
+
+	// The absolute-symlink target also stays unreachable for content: an
+	// open of the shadow-link fid must fail instead of handing out a fd to
+	// the host target.
+	rtyp, _, err := c.twalk(t, 1, 3, "shadowlink")
+	if err != nil || rtyp != 111 {
+		t.Fatalf("walk shadowlink to fid3: type=%d err=%v", rtyp, err)
+	}
+	if rtyp, rbody, err := c.tlopen(t, 3); err == nil && rtyp == 13 {
+		t.Fatalf("Tlopen on symlink-to-/etc/shadow fid succeeded; expected Rlerror")
+	} else if _, ok := c.rlerrorErrno(rtyp, rbody); !ok {
+		t.Fatalf("Tlopen on symlink fid: type=%d body=%x err=%v, want Rlerror", rtyp, rbody, err)
+	}
+}

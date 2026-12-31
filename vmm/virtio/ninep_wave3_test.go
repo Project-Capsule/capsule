@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	p9linux "github.com/hugelgupf/p9/linux"
 )
 
 // ninePDeviceEnv drives a NinePDevice through its virtqueue the way the
@@ -21,6 +23,10 @@ type ninePDeviceEnv struct {
 	availIdx uint16
 	repAddr  uint64
 	repCap   int
+	// quiet marks sends issued from a goroutine that may outlive the
+	// test (wedged-lock tests): timeouts return instead of t.Fatalf,
+	// which panics the binary when the test has already completed.
+	quiet bool
 }
 
 func newNinePDeviceEnv(t *testing.T, root string) *ninePDeviceEnv {
@@ -79,12 +85,18 @@ func (e *ninePDeviceEnv) send(typ byte, body []byte) (byte, []byte) {
 			break
 		}
 		if time.Now().After(deadline) {
+			if e.quiet {
+				return 0, nil
+			}
 			e.t.Fatalf("timed out waiting for 9p reply (tag %d)", e.tag)
 		}
 		time.Sleep(time.Millisecond)
 	}
 	usedLen := binary.LittleEndian.Uint32(e.mem[0x3004+uint64((e.availIdx-1)%8)*8+4:])
 	if usedLen == 0 || usedLen > uint32(e.repCap) {
+		if e.quiet {
+			return 0, nil
+		}
 		e.t.Fatalf("reply used length %d (tag %d)", usedLen, e.tag)
 	}
 	reply := append([]byte(nil), e.mem[e.repAddr:e.repAddr+uint64(usedLen)]...)
@@ -109,6 +121,9 @@ func (e *ninePDeviceEnv) tlock(fid uint32, typ byte, flags uint32) (byte, byte) 
 	body = p9AppendString(body, "test")
 	rtyp, rbody := e.send(52, body)
 	if rtyp != 53 || len(rbody) < 1 {
+		if e.quiet {
+			return 0, 0
+		}
 		e.t.Fatalf("Tlock: type=%d body=%x", rtyp, rbody)
 	}
 	return rtyp, rbody[0]
@@ -420,7 +435,11 @@ func TestNinePCloseBoundedUnderWedgedServer(t *testing.T) {
 	env.attachRoot()
 
 	// Hold the lock on fid2, then issue a blocking lock on fid3 (wedged
-	// for ninePLockWaitTimeout).
+	// for ninePLockWaitTimeout). The goroutine may outlive the test —
+	// after Close the device no longer completes its chain — so every
+	// send from here on runs quiet (no t.Fatalf past test completion;
+	// the main path issues no further sends).
+	env.quiet = true
 	env.tlock(2, 1, 0)
 	go env.tlock(3, 1, 1)
 
@@ -607,5 +626,53 @@ func TestNinePTreadCountClamped(t *testing.T) {
 	gotCount := binary.LittleEndian.Uint32(rbody[0:4])
 	if gotCount != 65504 {
 		t.Fatalf("Tread count = %d, want clamped 65504", gotCount)
+	}
+}
+
+// TestNinePUndecodableRequestDoesNotWedge pins the fuzz-found wedge in the
+// finding-24 family: the p9 server answers a request it cannot decode
+// (truncated body, string length running past the message) with an Rlerror
+// carrying NOTAG (0xFFFF) instead of the request's tag. Before the device
+// treated unmatched-tag replies as a server protocol anomaly, the hostile
+// request's chain stayed pending forever — every later request reusing that
+// tag was rejected EAGAIN and the guest's waiter never completed. Now the
+// unmatched reply marks the device dead, which completes all pending chains
+// with Rlerror EIO and fails further requests instead of wedging.
+func TestNinePUndecodableRequestDoesNotWedge(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := newNinePDeviceEnv(t, root)
+	if rtyp, _ := e.send(104, attachBody()); rtyp != 105 {
+		t.Fatalf("Tattach before hostile message failed: type=%d", rtyp)
+	}
+
+	// A truncated Tattach: size field (15) is larger than the 7-byte header
+	// (so the device forwards it) but far shorter than the body the p9
+	// server needs to decode it (23). NOTAG = 0xFFFF.
+	body := make([]byte, 0, 8)
+	var tmp [8]byte
+	binary.LittleEndian.PutUint32(tmp[0:4], 1)
+	binary.LittleEndian.PutUint32(tmp[4:8], 0xffffffff)
+	body = append(body, tmp[:8]...)
+	trunc := p9AppendString(body, "") // uname only; aname/n_uid missing
+	rtyp, rbody := e.send(104, trunc)
+	if rtyp != 7 {
+		t.Fatalf("truncated Tattach: reply type=%d body=%x, want Rlerror", rtyp, rbody)
+	}
+	// The wedged chain must be completed with the device's EIO death reply.
+	if errno := binary.LittleEndian.Uint32(rbody[0:4]); errno != uint32(p9linux.EIO) {
+		t.Fatalf("truncated Tattach: errno=%d, want EIO", errno)
+	}
+
+	// Further requests get the clean Rlerror EIO of the dead device instead
+	// of hanging (finding 24c semantics).
+	rtyp, rbody = e.send(104, attachBody())
+	if rtyp != 7 {
+		t.Fatalf("request after device death: reply type=%d body=%x, want Rlerror", rtyp, rbody)
+	}
+	if errno := binary.LittleEndian.Uint32(rbody[0:4]); errno != uint32(p9linux.EIO) {
+		t.Fatalf("request after device death: errno=%d, want EIO", errno)
 	}
 }

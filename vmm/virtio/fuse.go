@@ -917,7 +917,7 @@ func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte,
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
-	st, err := statAt(parentFD, base, false)
+	st, err := statAt(parentFD, base)
 	if err != nil {
 		_ = unix.Close(parentFD)
 		return nil, errnoFor(err), false
@@ -1455,7 +1455,7 @@ func (s *fuseServer) doReaddir(in []byte) ([]byte, int32, bool) {
 		ft := e.FuseType
 		if ft == 0 {
 			// d_type unknown on this filesystem: fall back to a stat.
-			cst, serr := statAt(dirFD, e.Name, false)
+			cst, serr := statAt(dirFD, e.Name)
 			if serr != nil {
 				// Entry vanished mid-page: skip it; its position slot
 				// disappears, matching POSIX readdir semantics for

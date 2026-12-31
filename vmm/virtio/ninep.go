@@ -343,6 +343,17 @@ func (d *NinePDevice) complete(tag uint16, resp []byte) {
 	}
 	if !ok {
 		d.mu.Unlock()
+		// A reply whose tag matches no pending request is a server-side
+		// protocol anomaly. The p9 server answers messages it cannot even
+		// decode (truncated bodies, string lengths running past the
+		// message) with Rlerror carrying NOTAG (0xFFFF) instead of the
+		// request's tag, so the hostile request's chain would otherwise
+		// stay pending forever — the silent-wedge class of finding 24c.
+		// Treat it like a server fatality: complete every pending chain
+		// with Rlerror EIO and fail further requests. An honest guest never
+		// produces unmatched replies; every reply we accept corresponds to
+		// exactly one request the device forwarded and tracks in pending.
+		d.markDead()
 		return
 	}
 	d.writeChainLocked(chain, resp)

@@ -82,13 +82,13 @@ func statFromFD(fd int) (confinedStat, error) {
 	return statFromUnix(&st), nil
 }
 
-func statAt(dirfd int, name string, follow bool) (confinedStat, error) {
+// statAt lstats `name` under an already-pinned parent dirfd without ever
+// following a final symlink: every caller reports a directory entry's or a
+// path's own stat (symlink included), never the target of a guest-planted
+// link.
+func statAt(dirfd int, name string) (confinedStat, error) {
 	var st unix.Stat_t
-	flags := unix.AT_SYMLINK_NOFOLLOW
-	if follow {
-		flags = 0
-	}
-	if err := unix.Fstatat(dirfd, name, &st, flags); err != nil {
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return confinedStat{}, err
 	}
 	return statFromUnix(&st), nil
@@ -122,26 +122,14 @@ func (r *confinedRoot) openParent(rel string) (int, string, error) {
 	return fd, name, nil
 }
 
-// lstatRel returns metadata for rel without following a final symlink.
+// lstatRel returns metadata for rel. This is the only stat surface the share
+// exposes and it is lstat-only: a getattr must never follow a final symlink,
+// so a guest-planted link to a host file outside the share leaks the link's
+// own metadata (target-string length, symlink mode) and never the target's
+// existence, size, uid/gid or timestamps. This matches the FUSE backend, and
+// 9P2000.L semantics: a fid identifies the object it walked to, and an honest
+// guest kernel follows links itself via Treadlink.
 func (r *confinedRoot) lstatRel(rel string) (confinedStat, error) {
-	return r.statRel(rel, false)
-}
-
-// openRelNoFollow resolves rel's parent with confinement and opens the bare
-// final component with O_NOFOLLOW. The parent dirfd pins the directory so a
-// racing rename of the parent path cannot redirect the open.
-func (r *confinedRoot) openRelNoFollow(rel string, flags int, perm uint32) (int, error) {
-	parentFD, name, err := r.openParent(rel)
-	if err != nil {
-		return -1, err
-	}
-	defer unix.Close(parentFD)
-	return unix.Openat(parentFD, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
-}
-
-// statRel returns metadata for rel, optionally following a final symlink, but
-// only after confinement-safe resolution.
-func (r *confinedRoot) statRel(rel string, follow bool) (confinedStat, error) {
 	if rel == "" {
 		fd, err := r.dupRootFD()
 		if err != nil {
@@ -155,7 +143,19 @@ func (r *confinedRoot) statRel(rel string, follow bool) (confinedStat, error) {
 		return confinedStat{}, err
 	}
 	defer unix.Close(parentFD)
-	return statAt(parentFD, name, follow)
+	return statAt(parentFD, name)
+}
+
+// openRelNoFollow resolves rel's parent with confinement and opens the bare
+// final component with O_NOFOLLOW. The parent dirfd pins the directory so a
+// racing rename of the parent path cannot redirect the open.
+func (r *confinedRoot) openRelNoFollow(rel string, flags int, perm uint32) (int, error) {
+	parentFD, name, err := r.openParent(rel)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(parentFD)
+	return unix.Openat(parentFD, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
 }
 
 // readlinkRel reads the symlink at rel. Only the parent is resolved through
