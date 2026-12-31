@@ -3,12 +3,34 @@ package virtio
 import (
 	"encoding/binary"
 	"io"
+	"strings"
 	"sync"
+
+	p9linux "github.com/hugelgupf/p9/linux"
 )
 
 // Virtio 9p feature bits (linux/virtio_9p.h).
 const (
 	ninePFeatureMountTag uint64 = 1 << 0
+)
+
+// 9p transport limits. The p9 server rejects messages over its hard
+// maximumLength (4 MiB) and negotiates a per-connection msize via
+// Tversion/Rversion. The device enforces the smaller of the negotiated msize
+// and this hard cap before reading guest descriptors into host memory, so a
+// malicious guest cannot make one doorbell copy ~8 GiB of repeatedly-referenced
+// guest RAM into Go heaps.
+const (
+	ninePMaxRequestBytes = 4 << 20
+	// ninePMaxQueuedBytes bounds total bytes buffered in reqCh (plus the
+	// message currently being handed to the p9 server). When full, new
+	// requests are rejected with Rlerror EAGAIN rather than dropping the
+	// oldest: dropping an already-accepted request would leave its tag in
+	// d.pending with no reply and hang the guest's request forever, whereas a
+	// synchronous Rlerror is a clean, retryable failure.
+	ninePMaxQueuedBytes = 8 << 20
+	ninePTypeRlerror    = 7
+	ninePTypeRversion   = 101
 )
 
 // NinePDevice exposes a host directory to the guest through virtio-9p using
@@ -37,6 +59,15 @@ type NinePDevice struct {
 	wg      sync.WaitGroup
 	closeMu sync.Once
 
+	// reqLimit is the per-request byte cap: min(negotiated msize, 4 MiB).
+	// It starts at the hard cap before Tversion and is updated from the
+	// server's Rversion reply.
+	reqLimit uint64
+	// maxQueuedBytes/queuedBytes bound the bytes queued between Notify and
+	// the p9 server feeder (see ninePMaxQueuedBytes).
+	maxQueuedBytes int
+	queuedBytes    int
+
 	// On the device's own lifecycle wait group; response goroutine exits when
 	// server closes the response pipe.
 }
@@ -44,11 +75,13 @@ type NinePDevice struct {
 // NewNinePDevice creates a virtio-9p device exporting root under mount tag.
 func NewNinePDevice(mem Memory, tag, root string) *NinePDevice {
 	return &NinePDevice{
-		mem:     mem,
-		tag:     tag,
-		root:    root,
-		queue:   NewQueue(128, mem),
-		pending: make(map[uint16]*Chain),
+		mem:            mem,
+		tag:            tag,
+		root:           root,
+		queue:          NewQueue(128, mem),
+		pending:        make(map[uint16]*Chain),
+		reqLimit:       ninePMaxRequestBytes,
+		maxQueuedBytes: ninePMaxQueuedBytes,
 	}
 }
 
@@ -121,7 +154,14 @@ func (d *NinePDevice) Activate() {
 		for {
 			select {
 			case msg := <-d.reqCh:
-				if _, err := d.reqW.Write(msg); err != nil {
+				_, err := d.reqW.Write(msg)
+				d.mu.Lock()
+				d.queuedBytes -= len(msg)
+				if d.queuedBytes < 0 {
+					d.queuedBytes = 0
+				}
+				d.mu.Unlock()
+				if err != nil {
 					return
 				}
 			case <-d.stopCh:
@@ -164,8 +204,36 @@ func (d *NinePDevice) readResponses(r io.Reader) {
 	}
 }
 
+// updateReqLimitLocked records the msize negotiated in an Rversion reply.
+// Only a successful 9P2000.L version reply lowers the cap; malformed or
+// unknown-version replies leave the hard 4 MiB cap in place. Caller holds
+// d.mu.
+func (d *NinePDevice) updateReqLimitLocked(resp []byte) {
+	if len(resp) < 13 || resp[4] != ninePTypeRversion {
+		return
+	}
+	msize := binary.LittleEndian.Uint32(resp[7:11])
+	if msize < 7 {
+		return
+	}
+	vlen := int(binary.LittleEndian.Uint16(resp[11:13]))
+	if vlen < 0 || 13+vlen > len(resp) {
+		return
+	}
+	ver := string(resp[13 : 13+vlen])
+	if !strings.HasPrefix(ver, "9P2000.L") {
+		return
+	}
+	limit := uint64(msize)
+	if limit > ninePMaxRequestBytes {
+		limit = ninePMaxRequestBytes
+	}
+	d.reqLimit = limit
+}
+
 func (d *NinePDevice) complete(tag uint16, resp []byte) {
 	d.mu.Lock()
+	d.updateReqLimitLocked(resp)
 	chain, ok := d.pending[tag]
 	if ok {
 		delete(d.pending, tag)
@@ -192,16 +260,42 @@ func (d *NinePDevice) complete(tag uint16, resp []byte) {
 	}
 }
 
+// rejectRequestLocked completes chain with a 9P2000.L Rlerror carrying errno,
+// so a rejected request still produces a clean per-tag reply instead of a
+// zero-length completion or a hung guest request. Caller holds d.mu.
+func (d *NinePDevice) rejectRequestLocked(chain *Chain, tag uint16, errno uint32) {
+	var reply [11]byte
+	binary.LittleEndian.PutUint32(reply[0:4], uint32(len(reply)))
+	reply[4] = ninePTypeRlerror
+	binary.LittleEndian.PutUint16(reply[5:7], tag)
+	binary.LittleEndian.PutUint32(reply[7:11], errno)
+	usedLen := uint32(0)
+	if chain.WritableLen() >= uint64(len(reply)) {
+		if err := chain.WriteWritable(d.mem, reply[:]); err == nil {
+			usedLen = uint32(len(reply))
+		}
+	}
+	_ = d.queue.PushUsed(chain.Head, usedLen)
+}
+
 // Notify drains available request chains and hands them to the 9p server.
+//
+// Request-size policy: a chain whose readable length exceeds the negotiated
+// msize (or the 4 MiB hard cap before negotiation) is rejected with Rlerror
+// EMSGSIZE after reading only a 7-byte prefix for the tag. The payload is
+// never copied or allocated. Queue policy: when reqCh is at its packet/byte
+// cap, the new request is rejected with Rlerror EAGAIN; accepted requests are
+// never silently dropped.
 func (d *NinePDevice) Notify(q int) {
 	if q != 0 {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closed || !d.activated {
+		d.mu.Unlock()
 		return
 	}
+	usedNow := false
 	limit := int(d.queue.SizeSnapshot())
 	for processed := 0; processed < limit; processed++ {
 		chain, err := d.queue.PopChain()
@@ -210,32 +304,66 @@ func (d *NinePDevice) Notify(q int) {
 		}
 		if err != nil {
 			_ = d.queue.PushUsed(chain.Head, 0)
+			usedNow = true
 			continue
 		}
-		out, rerr := chain.ReadOut(d.mem)
+		total := chain.ReadableLen()
+		if total < 7 {
+			_ = d.queue.PushUsed(chain.Head, 0)
+			usedNow = true
+			continue
+		}
+		if total > d.reqLimit {
+			var tag uint16
+			if pre, perr := chain.ReadOutPrefix(d.mem, 7); perr == nil && len(pre) == 7 {
+				tag = binary.LittleEndian.Uint16(pre[5:7])
+			}
+			d.rejectRequestLocked(chain, tag, uint32(p9linux.EMSGSIZE))
+			usedNow = true
+			continue
+		}
+		out, rerr := chain.ReadOutCapped(d.mem, d.reqLimit)
 		if rerr != nil || len(out) < 7 {
 			_ = d.queue.PushUsed(chain.Head, 0)
+			usedNow = true
 			continue
 		}
 		size := binary.LittleEndian.Uint32(out[0:4])
+		tag := binary.LittleEndian.Uint16(out[5:7])
 		if size < 7 || uint64(size) > uint64(len(out)) {
-			_ = d.queue.PushUsed(chain.Head, 0)
+			errno := uint32(p9linux.EINVAL)
+			if uint64(size) > d.reqLimit {
+				errno = uint32(p9linux.EMSGSIZE)
+			}
+			d.rejectRequestLocked(chain, tag, errno)
+			usedNow = true
 			continue
 		}
-		msg := out[:size]
-		tag := binary.LittleEndian.Uint16(out[5:7])
 		if _, dup := d.pending[tag]; dup {
 			_ = d.queue.PushUsed(chain.Head, 0)
+			usedNow = true
+			continue
+		}
+		msg := out[:size:size]
+		if len(d.reqCh) >= cap(d.reqCh) || d.queuedBytes+len(msg) > d.maxQueuedBytes {
+			d.rejectRequestLocked(chain, tag, uint32(p9linux.EAGAIN))
+			usedNow = true
 			continue
 		}
 		d.pending[tag] = chain
-		copyMsg := append([]byte(nil), msg...)
 		select {
-		case d.reqCh <- copyMsg:
+		case d.reqCh <- msg:
+			d.queuedBytes += len(msg)
 		default:
 			delete(d.pending, tag)
-			_ = d.queue.PushUsed(chain.Head, 0)
+			d.rejectRequestLocked(chain, tag, uint32(p9linux.EAGAIN))
+			usedNow = true
 		}
+	}
+	irq := d.irq
+	d.mu.Unlock()
+	if usedNow && irq != nil {
+		irq()
 	}
 }
 
@@ -245,6 +373,7 @@ func (d *NinePDevice) Notify(q int) {
 func (d *NinePDevice) Reset() {
 	d.mu.Lock()
 	d.pending = make(map[uint16]*Chain)
+	d.reqLimit = ninePMaxRequestBytes
 	d.mu.Unlock()
 }
 

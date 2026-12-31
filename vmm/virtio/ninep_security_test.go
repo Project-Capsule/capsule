@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -431,3 +432,308 @@ func getxattrPath(path, attr string) ([]byte, error) {
 }
 
 var _ = io.EOF
+
+func startRawNinePServerWithLimits(t *testing.T, root string, maxFids, maxOpen int) (*p9RawClient, func()) {
+	t.Helper()
+	clientSide, serverSide := net.Pipe()
+	srv := newNinePServerWithLimits(root, maxFids, maxOpen)
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Handle(serverSide, serverSide)
+		close(done)
+	}()
+	c := &p9RawClient{conn: clientSide}
+	rtyp, _, err := c.call(100, p9StrBody(nil, 65536, "9P2000.L"))
+	if err != nil || rtyp != 101 {
+		t.Fatalf("Tversion: type=%d err=%v", rtyp, err)
+	}
+	return c, func() {
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func ninePSetupQueue(mem []byte, dev *NinePDevice) {
+	const descAddr = 0x1000
+	const availAddr = 0x2000
+	const usedAddr = 0x3000
+	q := dev.Queues()[0]
+	q.DescAddr, q.AvailAddr, q.UsedAddr = descAddr, availAddr, usedAddr
+	q.Size = 8
+	q.Ready = true
+	q.InitIndices()
+}
+
+func TestNinePOversizedRequestRejectedBeforeAllocation(t *testing.T) {
+	root := t.TempDir()
+	mem := make([]byte, 0x40000)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev.Activate()
+	defer dev.Close()
+	ninePSetupQueue(mem, dev)
+
+	const descAddr, availAddr, usedAddr = 0x1000, 0x2000, 0x3000
+	const reqAddr, repAddr = 0x10000, 0x20000
+	// Guest header prefix in memory so the device can parse the tag for its
+	// Rlerror reply without copying the 64 MiB descriptor payload.
+	mem[reqAddr+4] = 100 // Tversion
+	binary.LittleEndian.PutUint16(mem[reqAddr+5:], 0x1234)
+	// Descriptor 0 claims 64 MiB readable pointing into our 256 KiB memory.
+	binary.LittleEndian.PutUint64(mem[descAddr:], reqAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+8:], 64<<20)
+	binary.LittleEndian.PutUint16(mem[descAddr+12:], DescFlagNext)
+	binary.LittleEndian.PutUint16(mem[descAddr+14:], 1)
+	binary.LittleEndian.PutUint64(mem[descAddr+16:], repAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+24:], 4096)
+	binary.LittleEndian.PutUint16(mem[descAddr+28:], DescFlagWrite)
+	binary.LittleEndian.PutUint16(mem[descAddr+30:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+4:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+2:], 1)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	dev.Notify(0)
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 8<<20 {
+		t.Fatalf("oversized 9p request allocated %d bytes; must be rejected before copying", allocated)
+	}
+	if used := binary.LittleEndian.Uint16(mem[usedAddr+2:]); used != 1 {
+		t.Fatalf("used idx = %d, want 1", used)
+	}
+	usedLen := binary.LittleEndian.Uint32(mem[usedAddr+8:])
+	if usedLen != 11 {
+		t.Fatalf("used len = %d, want 11-byte Rlerror", usedLen)
+	}
+	reply := mem[repAddr : repAddr+usedLen]
+	if reply[4] != 7 {
+		t.Fatalf("reply type = %d, want Rlerror(7)", reply[4])
+	}
+	if tag := binary.LittleEndian.Uint16(reply[5:7]); tag != 0x1234 {
+		t.Fatalf("Rlerror tag = %#x, want 0x1234", tag)
+	}
+	if errno := binary.LittleEndian.Uint32(reply[7:11]); errno != 90 { // EMSGSIZE
+		t.Fatalf("Rlerror errno = %d, want EMSGSIZE(90)", errno)
+	}
+}
+
+func TestNinePNegotiatedMsizeRejectsOversizedRequest(t *testing.T) {
+	root := t.TempDir()
+	mem := make([]byte, 0x40000)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev.Activate()
+	defer dev.Close()
+	ninePSetupQueue(mem, dev)
+
+	const descAddr, availAddr, usedAddr = 0x1000, 0x2000, 0x3000
+	const reqAddr, repAddr = 0x10000, 0x20000
+
+	// First request: Tversion with msize=4096.
+	version := "9P2000.L"
+	verLen := 4 + 1 + 2 + 4 + 2 + len(version)
+	ver := make([]byte, verLen)
+	binary.LittleEndian.PutUint32(ver[0:4], uint32(verLen))
+	ver[4] = 100
+	binary.LittleEndian.PutUint16(ver[5:7], 1)
+	binary.LittleEndian.PutUint32(ver[7:11], 4096)
+	binary.LittleEndian.PutUint16(ver[11:13], uint16(len(version)))
+	copy(ver[13:], version)
+	copy(mem[reqAddr:], ver)
+	binary.LittleEndian.PutUint64(mem[descAddr:], reqAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+8:], uint32(len(ver)))
+	binary.LittleEndian.PutUint16(mem[descAddr+12:], DescFlagNext)
+	binary.LittleEndian.PutUint16(mem[descAddr+14:], 1)
+	binary.LittleEndian.PutUint64(mem[descAddr+16:], repAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+24:], 4096)
+	binary.LittleEndian.PutUint16(mem[descAddr+28:], DescFlagWrite)
+	binary.LittleEndian.PutUint16(mem[descAddr+30:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+4:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+2:], 1)
+	dev.Notify(0)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		dev.mu.Lock()
+		used := binary.LittleEndian.Uint16(mem[usedAddr+2:])
+		dev.mu.Unlock()
+		if used != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Rversion")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	dev.mu.Lock()
+	firstUsedLen := binary.LittleEndian.Uint32(mem[usedAddr+8:])
+	firstReply := append([]byte(nil), mem[repAddr:repAddr+firstUsedLen]...)
+	dev.mu.Unlock()
+	if firstReply[4] != 101 {
+		t.Fatalf("expected Rversion, got type=%d", firstReply[4])
+	}
+
+	// Second request: 8192 readable bytes exceeds negotiated msize 4096.
+	const req2Addr, rep2Addr = 0x12000, 0x24000
+	binary.LittleEndian.PutUint32(mem[req2Addr:], 8192)
+	mem[req2Addr+4] = 100
+	binary.LittleEndian.PutUint16(mem[req2Addr+5:], 0x3344)
+	const desc2 = descAddr + 32
+	const desc3 = descAddr + 48
+	binary.LittleEndian.PutUint64(mem[desc2:], req2Addr)
+	binary.LittleEndian.PutUint32(mem[desc2+8:], 8192)
+	binary.LittleEndian.PutUint16(mem[desc2+12:], DescFlagNext)
+	binary.LittleEndian.PutUint16(mem[desc2+14:], 3)
+	binary.LittleEndian.PutUint64(mem[desc3:], rep2Addr)
+	binary.LittleEndian.PutUint32(mem[desc3+8:], 4096)
+	binary.LittleEndian.PutUint16(mem[desc3+12:], DescFlagWrite)
+	binary.LittleEndian.PutUint16(mem[desc3+14:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+4+2:], 2)
+	binary.LittleEndian.PutUint16(mem[availAddr+2:], 2)
+	dev.Notify(0)
+	if used := binary.LittleEndian.Uint16(mem[usedAddr+2:]); used != 2 {
+		t.Fatalf("used idx = %d, want 2", used)
+	}
+	reply2 := mem[rep2Addr : rep2Addr+11]
+	if reply2[4] != 7 || binary.LittleEndian.Uint32(reply2[7:11]) != 90 {
+		t.Fatalf("oversized request reply type=%d errno=%d, want Rlerror/EMSGSIZE", reply2[4], binary.LittleEndian.Uint32(reply2[7:11]))
+	}
+	if tag := binary.LittleEndian.Uint16(reply2[5:7]); tag != 0x3344 {
+		t.Fatalf("tag = %#x, want 0x3344", tag)
+	}
+}
+
+func TestNinePQueueByteCapRejectsNewRequest(t *testing.T) {
+	root := t.TempDir()
+	mem := make([]byte, 0x40000)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev.Activate()
+	defer dev.Close()
+	dev.maxQueuedBytes = 4 // smaller than the minimal 9p message
+	ninePSetupQueue(mem, dev)
+
+	const descAddr, availAddr, usedAddr = 0x1000, 0x2000, 0x3000
+	const reqAddr, repAddr = 0x10000, 0x20000
+	req := make([]byte, 13)
+	binary.LittleEndian.PutUint32(req[0:4], 13)
+	req[4] = 100
+	binary.LittleEndian.PutUint16(req[5:7], 0x7788)
+	copy(mem[reqAddr:], req)
+	binary.LittleEndian.PutUint64(mem[descAddr:], reqAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+8:], uint32(len(req)))
+	binary.LittleEndian.PutUint16(mem[descAddr+12:], DescFlagNext)
+	binary.LittleEndian.PutUint16(mem[descAddr+14:], 1)
+	binary.LittleEndian.PutUint64(mem[descAddr+16:], repAddr)
+	binary.LittleEndian.PutUint32(mem[descAddr+24:], 4096)
+	binary.LittleEndian.PutUint16(mem[descAddr+28:], DescFlagWrite)
+	binary.LittleEndian.PutUint16(mem[availAddr+4:], 0)
+	binary.LittleEndian.PutUint16(mem[availAddr+2:], 1)
+	dev.Notify(0)
+
+	usedLen := binary.LittleEndian.Uint32(mem[usedAddr+8:])
+	if usedLen != 11 {
+		t.Fatalf("used len = %d, want 11-byte Rlerror", usedLen)
+	}
+	reply := mem[repAddr : repAddr+usedLen]
+	if reply[4] != 7 {
+		t.Fatalf("reply type = %d, want Rlerror", reply[4])
+	}
+	if errno := binary.LittleEndian.Uint32(reply[7:11]); errno != 11 { // EAGAIN
+		t.Fatalf("Rlerror errno = %d, want EAGAIN(11)", errno)
+	}
+}
+
+func (c *p9RawClient) twalk(t *testing.T, fid, newfid uint32, names ...string) (byte, []byte, error) {
+	t.Helper()
+	body := make([]byte, 10)
+	binary.LittleEndian.PutUint32(body[0:4], fid)
+	binary.LittleEndian.PutUint32(body[4:8], newfid)
+	binary.LittleEndian.PutUint16(body[8:10], uint16(len(names)))
+	for _, n := range names {
+		body = p9AppendString(body, n)
+	}
+	return c.call(110, body)
+}
+
+func (c *p9RawClient) tclunk(t *testing.T, fid uint32) (byte, []byte, error) {
+	t.Helper()
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, fid)
+	return c.call(120, body)
+}
+
+func (c *p9RawClient) tlopen(t *testing.T, fid uint32) (byte, []byte, error) {
+	t.Helper()
+	body := make([]byte, 8)
+	binary.LittleEndian.PutUint32(body[0:4], fid)
+	return c.call(12, body)
+}
+
+func TestNinePFidCapReturnsENFILE(t *testing.T) {
+	const maxFids = 4
+	root := t.TempDir()
+	c, stop := startRawNinePServerWithLimits(t, root, maxFids, 16)
+	defer stop()
+	c.attach(t, 1) // live fid #1
+	for fid := uint32(2); fid <= maxFids; fid++ {
+		rtyp, rbody, err := c.twalk(t, 1, fid)
+		if err != nil || rtyp != 111 {
+			t.Fatalf("clone to fid %d: type=%d err=%v body=%x", fid, rtyp, err, rbody)
+		}
+	}
+	// Next clone exceeds the per-connection fid cap.
+	rtyp, rbody, err := c.twalk(t, 1, maxFids+1)
+	if err != nil {
+		t.Fatalf("Twalk over cap: %v", err)
+	}
+	if errno, ok := c.rlerrorErrno(rtyp, rbody); !ok || errno != 23 { // ENFILE
+		t.Fatalf("Twalk over fid cap: type=%d errno=%d ok=%v, want Rlerror ENFILE(23)", rtyp, errno, ok)
+	}
+	// Clunking one fid frees a slot.
+	if rtyp, rbody, err = c.tclunk(t, 2); err != nil || rtyp != 121 {
+		t.Fatalf("Tclunk: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+	rtyp, rbody, err = c.twalk(t, 1, maxFids+1)
+	if err != nil || rtyp != 111 {
+		t.Fatalf("Twalk after clunk: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+}
+
+func TestNinePOpenFileCapReturnsEMFILE(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, stop := startRawNinePServerWithLimits(t, root, 16, 2)
+	defer stop()
+	c.attach(t, 1)
+	// Walk root to three separate fids for the same file.
+	for fid := uint32(2); fid <= 4; fid++ {
+		rtyp, rbody, err := c.twalk(t, 1, fid, "f.txt")
+		if err != nil || rtyp != 111 {
+			t.Fatalf("walk f.txt to fid %d: type=%d err=%v body=%x", fid, rtyp, err, rbody)
+		}
+	}
+	if rtyp, rbody, err := c.tlopen(t, 2); err != nil || rtyp != 13 {
+		t.Fatalf("Tlopen fid2: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+	if rtyp, rbody, err := c.tlopen(t, 3); err != nil || rtyp != 13 {
+		t.Fatalf("Tlopen fid3: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+	rtyp, rbody, err := c.tlopen(t, 4)
+	if err != nil {
+		t.Fatalf("Tlopen fid4: %v", err)
+	}
+	if errno, ok := c.rlerrorErrno(rtyp, rbody); !ok || errno != 24 { // EMFILE
+		t.Fatalf("Tlopen over open cap: type=%d errno=%d ok=%v, want Rlerror EMFILE(24)", rtyp, errno, ok)
+	}
+	// Clunking an open fid releases its host fd slot; the next open succeeds.
+	if rtyp, rbody, err = c.tclunk(t, 2); err != nil || rtyp != 121 {
+		t.Fatalf("Tclunk fid2: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+	if rtyp, rbody, err = c.tlopen(t, 4); err != nil || rtyp != 13 {
+		t.Fatalf("Tlopen fid4 after clunk: type=%d err=%v body=%x", rtyp, err, rbody)
+	}
+}

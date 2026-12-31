@@ -66,7 +66,10 @@ func TestNinePTagConfigAndVersionExchange(t *testing.T) {
 	dev.Notify(0)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if binary.LittleEndian.Uint16(mem[usedAddr+2:]) == 1 {
+		dev.mu.Lock()
+		used := binary.LittleEndian.Uint16(mem[usedAddr+2:])
+		dev.mu.Unlock()
+		if used == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -74,11 +77,14 @@ func TestNinePTagConfigAndVersionExchange(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	dev.mu.Lock()
 	usedLen := binary.LittleEndian.Uint32(mem[usedAddr+8:])
 	if usedLen < 13 {
+		dev.mu.Unlock()
 		t.Fatalf("short 9p reply: %d", usedLen)
 	}
-	reply := mem[repAddr : repAddr+usedLen]
+	reply := append([]byte(nil), mem[repAddr:repAddr+usedLen]...)
+	dev.mu.Unlock()
 	if gotSize := binary.LittleEndian.Uint32(reply[0:4]); int(gotSize) != len(reply) {
 		t.Fatalf("reply size field %d, actual %d", gotSize, len(reply))
 	}

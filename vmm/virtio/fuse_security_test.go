@@ -313,3 +313,106 @@ func TestFuseFinalComponentSwapSetattrFH(t *testing.T) {
 		t.Fatalf("outside target modified via swapped final component: %q", got)
 	}
 }
+
+func TestFuseOpenHandleCapReturnsEMFILE(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newFuseServer(root)
+	defer s.close()
+	s.maxOpens = 4
+
+	errno, body := fuseDo(t, s, fuseOpLookup, 1, 1, mkCString("f.txt"))
+	if errno != 0 {
+		t.Fatalf("lookup errno=%d", errno)
+	}
+	nodeID := binary.LittleEndian.Uint64(body[0:8])
+	var lastFH uint64
+	for i := 0; i < 4; i++ {
+		errno, body = fuseDo(t, s, fuseOpOpen, uint64(10+i), nodeID, make([]byte, 8))
+		if errno != 0 {
+			t.Fatalf("open %d errno=%d", i, errno)
+		}
+		lastFH = binary.LittleEndian.Uint64(body[0:8])
+	}
+	// Fifth open beyond the per-device cap returns EMFILE and does not open
+	// another host fd.
+	errno, _ = fuseDo(t, s, fuseOpOpen, 20, nodeID, make([]byte, 8))
+	if errno != -fuseErrMFile {
+		t.Fatalf("open over cap errno=%d, want -EMFILE(%d)", errno, -fuseErrMFile)
+	}
+	if len(s.opens) != 4 {
+		t.Fatalf("opens map grew to %d on rejected open", len(s.opens))
+	}
+	// CREATE also fails with EMFILE at the cap and must not leave a file.
+	cr := make([]byte, 16)
+	putU32(cr[0:4], 0o644)
+	cr = append(cr, mkCString("new.txt")...)
+	errno, _ = fuseDo(t, s, fuseOpCreate, 21, 1, cr)
+	if errno != -fuseErrMFile {
+		t.Fatalf("create over cap errno=%d, want -EMFILE(%d)", errno, -fuseErrMFile)
+	}
+	if _, statErr := os.Lstat(filepath.Join(root, "new.txt")); statErr == nil {
+		t.Fatalf("create over cap still created file")
+	}
+	// Releasing one handle frees a slot.
+	rel := make([]byte, 8)
+	putU64(rel[0:8], lastFH)
+	if errno, _ = fuseDo(t, s, fuseOpRelease, 22, nodeID, rel); errno != 0 {
+		t.Fatalf("release errno=%d", errno)
+	}
+	if errno, _ = fuseDo(t, s, fuseOpOpen, 23, nodeID, make([]byte, 8)); errno != 0 {
+		t.Fatalf("open after release errno=%d", errno)
+	}
+}
+
+func TestVirtioFSResetClosesOpenHandles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dev := NewVirtioFSDevice(SliceMemory(make([]byte, 0x1000)), "tag", root)
+	defer dev.Close()
+	dev.Reset() // ensure a clean baseline server
+	dirBefore, ok := countOpenFDs()
+
+	for i := 0; i < 30; i++ {
+		// Lookup + open on the current server, then guest-trigger Reset.
+		raw := dev.server.handle(fuseReq(fuseOpLookup, uint64(100+i), 1, mkCString("f.txt")))
+		errno, body := fuseResp(t, raw)
+		if errno != 0 {
+			t.Fatalf("iter %d lookup errno=%d", i, errno)
+		}
+		nodeID := binary.LittleEndian.Uint64(body[0:8])
+		raw = dev.server.handle(fuseReq(fuseOpOpen, uint64(200+i), nodeID, make([]byte, 8)))
+		if errno, _ := fuseResp(t, raw); errno != 0 {
+			t.Fatalf("iter %d open errno=%d", i, errno)
+		}
+		old := dev.server
+		if len(old.opens) != 1 {
+			t.Fatalf("iter %d opens=%d, want 1", i, len(old.opens))
+		}
+		dev.Reset()
+		if len(old.opens) != 0 {
+			t.Fatalf("iter %d Reset leaked %d open handles", i, len(old.opens))
+		}
+		if old.rootDir != nil {
+			t.Fatalf("iter %d Reset leaked root dirfd", i)
+		}
+	}
+	if ok {
+		dirAfter, okAfter := countOpenFDs()
+		if okAfter && dirAfter > dirBefore+2 {
+			t.Fatalf("fd count grew across resets: before=%d after=%d", dirBefore, dirAfter)
+		}
+	}
+}
+
+func countOpenFDs() (int, bool) {
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return 0, false
+	}
+	return len(entries), true
+}

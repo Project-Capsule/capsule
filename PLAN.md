@@ -65,23 +65,23 @@ stopgap short of the per-VM helper process in §0 above.
 - [ ] **4 (HIGH, wave 1 partial / wave 3 remaining)** — queue/transport races: wave-1 snapshot guard (`Queue.mu`) kills mid-loop divide-by-zero and config races; full queue/transport state-machine locking remains wave 3.
 - [x] **5 (HIGH, wave 1)** — avail-index delta validation marks malformed ring broken; per-doorbell drain budget ≤ queue size in every device `Notify`.
 - [x] **6 (HIGH, wave 1)** — blk 4 MiB request cap + `VIRTIO_BLK_F_SIZE_MAX`, pre-allocation bounds, chunked streaming reads, no `uint32` truncation.
-- [ ] **7 (HIGH, wave 2)** — vsock guest→host receive buffer credit enforcement/cap.
-- [ ] **8 (HIGH, wave 2)** — vsock `pendingRx` count/byte cap and reply coalescing.
-- [ ] **9 (HIGH, wave 2)** — 9p request-size cap at negotiated msize/hard 4 MiB and bounded queued bytes.
+- [x] **7 (HIGH, wave 2)** — vsock guest→host receive buffer credit enforced in `handleGuestPacketLocked` (over-credit RW dropped + RST/connection failed); `rxBuf` hard byte backstop and released when drained.
+- [x] **8 (HIGH, wave 2)** — vsock `pendingRx` capped by packets (256) and bytes (1 MiB); CreditUpdates coalesce to one per connection, other stateless replies (RST) drop on full; `flushTxLocked` backpressures through `txPending`.
+- [x] **9 (HIGH, wave 2)** — 9p device enforces negotiated msize (from Rversion) / hard 4 MiB before copying, rejects oversized chains with Rlerror EMSGSIZE, and bounds queued request bytes (8 MiB, Rlerror EAGAIN on full; never drops accepted requests).
 - [x] **10 (HIGH, wave 1)** — p9 `umask(0)` leak eliminated by replacing `localfs` with the confined backend (never touches process umask); regression test asserts umask preserved across Tattach.
-- [ ] **11 (HIGH, wave 2)** — virtio-fs open-handle cap and Reset fd cleanup (Reset now closes old server; cap pending).
-- [ ] **12 (HIGH, wave 4)** — UART serial flood caps/rate limit, IRQ transition, sink off PIO lock.
+- [x] **11 (HIGH, wave 2)** — virtio-fs per-device open-handle cap (1024, EMFILE beyond) and Reset closes old server handles (regression test asserts no fd leak across resets).
+- [x] **12 (HIGH, wave 2)** — UART serial sink capped at latest 8 MiB (`uart.CappedWriter`), async bounded drop-on-full queue off `pioMu`, TX IRQ pulsed only on false→true edge, serial log perms 0600.
 - [ ] **13 (HIGH, wave 1 partial / wave 4 remaining)** — guest-RAM `MADV_DONTFORK|MADV_DONTDUMP`, capsuled `PR_SET_DUMPABLE=0` + `oom_score_adj=-500` shipped; admission control/cgroups aggregate caps remain wave 4.
 - [ ] **14 (HIGH, wave 4)** — share disk/inode quotas and honest statfs.
 - [x] **15 (MEDIUM, wave 1 partial / wave 3 remaining)** — net TX MTU+header cap/runt drop and vsock TX header-first size cap before `ReadAll` shipped; `Memory.Validate` pre-allocation check remains wave 3.
-- [ ] **16 (MEDIUM, wave 3)** — vsock credit forgery / `pendingRx` backpressure.
+- [x] **16 (MEDIUM, wave 2)** — vsock credit forgery closed: guest `buf_alloc` clamped to 1 MiB, `fwd_cnt` ahead of `txSent` is a protocol error (RST + failed conn), `pendingRx` bounds backpressure `Write`; credit math modulo-2³², batched replies append, reserved CIDs rejected.
 - [ ] **17 (MEDIUM, wave 3)** — TAP `WriteFrame` bounded wait/drop without holding device lock.
 - [ ] **18 (MEDIUM, wave 4)** — bridge L2 filtering/MAC+IP pinning; partial source-MAC enforcement.
 - [ ] **19 (MEDIUM, wave 3)** — FUSE FORGET/node-table bound and stale-node invalidation.
 - [ ] **20 (MEDIUM, wave 3/4)** — FUSE permission model, open mode honoring, setuid stripping, uid mapping.
 - [ ] **21 (MEDIUM, wave 3)** — FUSE synchronous I/O under locks/readdir cost.
-- [ ] **22 (MEDIUM, wave 2)** — 9p fid and open-fd caps.
-- [ ] **23 (MEDIUM, wave 2)** — 9p xattr write buffering cap (xattrs currently rejected outright).
+- [x] **22 (MEDIUM, wave 2)** — confined 9p backend caps live fids (4096, ENFILE) and concurrently open files (1024, EMFILE) per connection.
+- [x] **23 (MEDIUM, wave 2)** — moot: confined 9p backend rejects all xattr ops with EOPNOTSUPP, so txattrcreate cannot buffer guest data.
 - [ ] **24 (MEDIUM, wave 3)** — 9p lock/flush wedge, parser-death pending completion, bounded Close (locks currently ENOSYS).
 - [ ] **25 (MEDIUM, wave 3)** — 9p readdir/tread count bounds (entry count/byte budget + entry cap shipped in new backend; kernel-side errno audit pending).
 - [ ] **26 (MEDIUM, wave 3)** — net RX head-of-line poisoning, pending byte cap, Reset/readLoop recovery.

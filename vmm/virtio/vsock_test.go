@@ -97,6 +97,10 @@ func (h *vsockHarness) nextHostPacket() (VsockHeader, []byte) {
 	h.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
+		// The device writes guest memory under dev.mu; take the same lock
+		// while observing the used ring so the harness is race-clean when
+		// Dial/Write runs concurrently on another goroutine.
+		h.dev.mu.Lock()
 		idx := binary.LittleEndian.Uint16(h.mem[vsockUsedRx+2:])
 		if int(idx) > h.rxConsumed {
 			off := vsockUsedRx + 4 + (h.rxConsumed%8)*8
@@ -104,16 +108,20 @@ func (h *vsockHarness) nextHostPacket() (VsockHeader, []byte) {
 			length := binary.LittleEndian.Uint32(h.mem[off+4:])
 			h.rxConsumed++
 			if length < VsockHeaderSize || length > 4096 {
+				h.dev.mu.Unlock()
 				h.t.Fatalf("bad used length %d", length)
 			}
 			buf := h.mem[h.rxBase+uint64(id)*4096:]
-			hdr, err := DecodeVsockHeader(buf[:VsockHeaderSize])
+			hdrBytes := append([]byte(nil), buf[:VsockHeaderSize]...)
+			payload := append([]byte(nil), buf[VsockHeaderSize:length]...)
+			h.dev.mu.Unlock()
+			hdr, err := DecodeVsockHeader(hdrBytes)
 			if err != nil {
 				h.t.Fatal(err)
 			}
-			payload := append([]byte(nil), buf[VsockHeaderSize:length]...)
 			return hdr, payload
 		}
+		h.dev.mu.Unlock()
 		time.Sleep(time.Millisecond)
 	}
 	h.t.Fatalf("timed out waiting for host->guest vsock packet")

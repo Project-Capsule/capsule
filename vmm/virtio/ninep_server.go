@@ -13,5 +13,14 @@ import (
 // touches the process umask and refuses any operation that would resolve
 // outside the share root.
 func newNinePServer(dir string) *p9.Server {
-	return p9.NewServer(&confinedP9Attacher{dir: dir})
+	return newNinePServerWithLimits(dir, ninePMaxFids, ninePMaxOpenFiles)
+}
+
+// newNinePServerWithLimits is newNinePServer with explicit per-connection fid
+// and open-file caps; tests use smaller caps to exercise ENFILE/EMFILE.
+func newNinePServerWithLimits(dir string, maxFids, maxOpen int) *p9.Server {
+	return p9.NewServer(&confinedP9Attacher{
+		dir:    dir,
+		limits: newP9Limits(maxFids, maxOpen),
+	})
 }

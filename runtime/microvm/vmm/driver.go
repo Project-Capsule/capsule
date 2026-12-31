@@ -27,6 +27,7 @@ import (
 	capsulev1 "github.com/geekgonecrazy/capsule/models/capsule/v1"
 	"github.com/geekgonecrazy/capsule/runtime"
 	engine "github.com/geekgonecrazy/capsule/vmm"
+	"github.com/geekgonecrazy/capsule/vmm/uart"
 )
 
 // Default per-VM knobs.
@@ -255,11 +256,21 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 	// risks the 60s guest-ready timeout. `workload logs --serial` reads this
 	// file on demand.
 	serialFile := filepath.Join(vmDir, "vm-serial.log")
-	serialW, err := os.OpenFile(serialFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// Guest-controlled bytes land in this file; keep it owner-only (0600),
+	// and open read-write so the rolling cap can compact it in place. The
+	// CappedWriter bounds the file to the latest 8 MiB so a guest console
+	// flood cannot fill the /run tmpfs.
+	serialW, err := os.OpenFile(serialFile, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		_ = teardownTAP(tap)
 		return fmt.Errorf("open serial log %s: %w", serialFile, err)
 	}
+	if err := serialW.Chmod(0o600); err != nil {
+		_ = serialW.Close()
+		_ = teardownTAP(tap)
+		return fmt.Errorf("chmod serial log %s: %w", serialFile, err)
+	}
+	serialSink := uart.NewCappedWriter(serialW, uart.SerialLogLimit)
 
 	initrdPath := ""
 	if newRootfs {
@@ -281,7 +292,7 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		MAC:           macForName(name),
 		VsockGuestCID: 3, // guest CID; 0/1/2 are reserved.
 		Shares:        shares,
-		Serial:        serialW,
+		Serial:        serialSink,
 	}
 
 	machine, err := engine.New(cfg)

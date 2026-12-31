@@ -16,6 +16,14 @@ import (
 var (
 	ErrVsockNotReady = errors.New("vsock: guest driver not ready")
 	ErrVsockReset    = errors.New("vsock: connection reset by guest")
+	// ErrVsockProtocol marks a peer violating the virtio-vsock flow-control
+	// contract (for example claiming to have forwarded more bytes than the
+	// host ever sent). The host answers with RST and tears the connection down.
+	ErrVsockProtocol = errors.New("vsock: protocol violation by guest")
+	// ErrVsockCreditExceeded marks a guest that kept writing RW payload past
+	// the receive credit the host advertised. The excess packet is dropped
+	// and the connection is reset instead of buffering unbounded guest data.
+	ErrVsockCreditExceeded = errors.New("vsock: guest exceeded receive credit")
 )
 
 const (
@@ -24,6 +32,21 @@ const (
 	vsockMaxRWChunk             = 16 * 1024
 	vsockWriteBufferCap         = 512 * 1024
 	vsockPortFirst       uint32 = 1024
+
+	// vsockMaxPeerBufAlloc clamps a guest-advertised buf_alloc. A guest can
+	// claim an arbitrary 32-bit receive buffer in RESPONSE/CreditUpdate; the
+	// host must not let that turn into unbounded pendingRx growth.
+	vsockMaxPeerBufAlloc uint32 = 1 << 20
+
+	// vsockMaxRxBufBytes is an absolute backstop on guest->host bytes held
+	// in VsockConn.rxBuf, independent of protocol credit accounting.
+	vsockMaxRxBufBytes = 512 * 1024
+
+	// pendingRx is the host->guest reply queue drained only when the guest
+	// posts RX buffers. Bound it by both packet count and payload bytes so a
+	// guest that withholds RX buffers cannot grow it without limit.
+	vsockMaxPendingRxPackets = 256
+	vsockMaxPendingRxBytes   = 1 << 20
 )
 
 type vsockConnState int
@@ -59,13 +82,19 @@ type VsockDevice struct {
 	conns     map[uint32]*VsockConn // keyed by host-side (local) port
 	nextPort  uint32
 	pendingRx []*vsockOutPacket
+	// pendingRxBytes tracks the sum of payload lengths in pendingRx so byte
+	// caps and backpressure are O(1). Control packets have zero payload.
+	pendingRxBytes int
 }
 
 // NewVsockDevice creates a virtio-vsock device advertising guest CID cid.
 // Three queues are exposed (RX=0, TX=1, event=2) as required by the Linux
 // virtio_vsock driver.
 func NewVsockDevice(mem Memory, cid uint64) *VsockDevice {
-	if cid == 0 {
+	// Defensive check matching Config.Validate: 0, 1 and 2 (host CID) are
+	// reserved/invalid guest CIDs. Fall back to the default rather than
+	// advertise a reserved CID even when constructed outside the config path.
+	if cid <= VsockHostCID {
 		cid = VsockGuestCID
 	}
 	return &VsockDevice{
@@ -124,9 +153,12 @@ func (d *VsockDevice) Reset() {
 	defer d.mu.Unlock()
 	d.activated = false
 	d.pendingRx = nil
+	d.pendingRxBytes = 0
 	for port, c := range d.conns {
 		c.state = vsockFailed
 		c.err = ErrVsockReset
+		c.rxBuf = nil
+		c.txPending = nil
 		c.cond.Broadcast()
 		delete(d.conns, port)
 	}
@@ -142,15 +174,72 @@ func (d *VsockDevice) Close() error {
 	}
 	d.closed = true
 	d.pendingRx = nil
+	d.pendingRxBytes = 0
 	for port, c := range d.conns {
 		if c.state != vsockClosed {
 			c.state = vsockClosed
 			c.err = net.ErrClosed
 		}
+		c.rxBuf = nil
+		c.txPending = nil
 		c.cond.Broadcast()
 		delete(d.conns, port)
 	}
 	return nil
+}
+
+// pendingRxCanAcceptLocked reports whether another host->guest packet with
+// payloadLen payload bytes fits within the pendingRx packet and byte caps.
+// Caller holds d.mu.
+func (d *VsockDevice) pendingRxCanAcceptLocked(payloadLen int) bool {
+	if len(d.pendingRx) >= vsockMaxPendingRxPackets {
+		return false
+	}
+	if d.pendingRxBytes+payloadLen > vsockMaxPendingRxBytes {
+		return false
+	}
+	return true
+}
+
+// enqueuePendingRxLocked appends pkt to the bounded host->guest reply queue.
+//
+// Drop policy (documented because losing data must always be deliberate):
+//   - CreditUpdate replies are coalesced: at most one pending CreditUpdate
+//     per connection (same host/guest port pair). A newer update replaces the
+//     older one in place because it carries a monotonically higher fwd_cnt,
+//     so coalescing loses no information the guest needs.
+//   - All other packets, including stateless RST replies to unknown ports, are
+//     rejected (return false) once the packet or byte cap is reached. Those
+//     replies are advisory: a dropped RST only means the guest eventually
+//     times out/retries, and dropping them is always preferable to letting a
+//     guest with no RX buffers grow host memory without bound. Stream data is
+//     never dropped here; flushTxLocked checks pendingRx capacity before
+//     dequeuing txPending so data stays backpressured in txPending instead.
+func (d *VsockDevice) enqueuePendingRxLocked(pkt *vsockOutPacket) bool {
+	if pkt == nil {
+		return false
+	}
+	if pkt.hdr.Op == VsockOpCreditUpdate {
+		for _, existing := range d.pendingRx {
+			if existing.hdr.Op == VsockOpCreditUpdate &&
+				existing.hdr.SrcPort == pkt.hdr.SrcPort &&
+				existing.hdr.DstPort == pkt.hdr.DstPort {
+				d.pendingRxBytes -= len(existing.payload)
+				*existing = *pkt
+				d.pendingRxBytes += len(pkt.payload)
+				if d.pendingRxBytes < 0 {
+					d.pendingRxBytes = 0
+				}
+				return true
+			}
+		}
+	}
+	if !d.pendingRxCanAcceptLocked(len(pkt.payload)) {
+		return false
+	}
+	d.pendingRx = append(d.pendingRx, pkt)
+	d.pendingRxBytes += len(pkt.payload)
+	return true
 }
 
 // flushAndRaiseLocked flushes queued host->guest packets into the RX queue
@@ -167,6 +256,7 @@ func (d *VsockDevice) flushAndRaiseLocked() {
 // stream sockets). Caller holds d.mu.
 func (d *VsockDevice) flushRxLocked() bool {
 	usedAny := false
+	freed := false
 	limit := int(d.rx.SizeSnapshot())
 	for processed := 0; processed < limit && len(d.pendingRx) > 0; processed++ {
 		chain, err := d.rx.PopChain()
@@ -212,12 +302,29 @@ func (d *VsockDevice) flushRxLocked() bool {
 			break
 		}
 		if len(payload) == len(pkt.payload) {
+			d.pendingRxBytes -= len(pkt.payload)
 			d.pendingRx = d.pendingRx[1:]
+			if len(d.pendingRx) == 0 {
+				d.pendingRx = nil
+			}
+			freed = true
 		} else {
 			pkt.payload = pkt.payload[len(payload):]
+			d.pendingRxBytes -= len(payload)
 			pkt.hdr.Len = uint32(len(pkt.payload))
+			freed = true
+		}
+		if d.pendingRxBytes < 0 {
+			d.pendingRxBytes = 0
 		}
 		usedAny = true
+	}
+	// Draining pendingRx may have opened room for host writers blocked on
+	// txPending/pendingRx backpressure in Write.
+	if freed {
+		for _, c := range d.conns {
+			c.cond.Broadcast()
+		}
 	}
 	return usedAny
 }
@@ -274,16 +381,21 @@ func (d *VsockDevice) processTxLocked() {
 			data, rerr := chain.ReadOutCapped(d.mem, uint64(VsockHeaderSize+VsockMaxPayload))
 			if rerr == nil && len(data) >= VsockHeaderSize+int(hdr.Len) {
 				payload := data[VsockHeaderSize : VsockHeaderSize+int(hdr.Len)]
-				replies = d.handleGuestPacketLocked(hdr, payload)
+				// Append every reply in the batch. Overwriting here silently
+				// dropped all but the last packet's RST/CreditUpdate reply.
+				replies = append(replies, d.handleGuestPacketLocked(hdr, payload)...)
 			}
 		}
 		_ = d.tx.PushUsed(chain.Head, 0)
 		usedAny = true
 	}
+	enqueued := false
 	for _, p := range replies {
-		d.pendingRx = append(d.pendingRx, p)
+		if d.enqueuePendingRxLocked(p) {
+			enqueued = true
+		}
 	}
-	if usedAny || len(replies) > 0 {
+	if usedAny || enqueued {
 		d.flushAndRaiseLocked()
 	}
 }
@@ -310,6 +422,20 @@ func (d *VsockDevice) makeRstForGuestPacketLocked(hdr VsockHeader) *vsockOutPack
 	return d.makePacketLocked(hdr.DstPort, hdr.SrcPort, VsockOpRst, 0, nil)
 }
 
+// abortConnLocked fails the host-side connection and returns a single RST to
+// the guest. It clears buffered stream data and removes the connection from
+// the port map so subsequent guest packets to that port get the unknown-port
+// RST path. Caller holds d.mu.
+func (d *VsockDevice) abortConnLocked(conn *VsockConn, err error, hdr VsockHeader) []*vsockOutPacket {
+	conn.state = vsockFailed
+	conn.err = err
+	conn.rxBuf = nil
+	conn.txPending = nil
+	conn.cond.Broadcast()
+	delete(d.conns, conn.localPort)
+	return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
+}
+
 func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) []*vsockOutPacket {
 	if hdr.Type != VsockTypeStream {
 		return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
@@ -327,7 +453,19 @@ func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) [
 		return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
 	}
 	if hdr.Op != VsockOpRst && hdr.Op != VsockOpInvalid {
-		conn.peerBufAlloc = hdr.BufAlloc
+		// The guest's fwd_cnt is the number of host->guest bytes it has
+		// consumed; it must never be ahead of what we actually sent. Compare
+		// with signed modulo-2^32 distance so the check still works after
+		// txSent wraps past 4 GiB. Treat forward claims as a protocol error
+		// and reset instead of trusting forged credit.
+		if ahead := int32(hdr.FwdCnt - conn.txSent); ahead > 0 {
+			return d.abortConnLocked(conn, ErrVsockProtocol, hdr)
+		}
+		alloc := hdr.BufAlloc
+		if alloc > vsockMaxPeerBufAlloc {
+			alloc = vsockMaxPeerBufAlloc
+		}
+		conn.peerBufAlloc = alloc
 		conn.peerFwdCnt = hdr.FwdCnt
 	}
 	switch hdr.Op {
@@ -349,7 +487,19 @@ func (d *VsockDevice) handleGuestPacketLocked(hdr VsockHeader, payload []byte) [
 		if conn.state != vsockEstablished {
 			return []*vsockOutPacket{d.makeRstForGuestPacketLocked(hdr)}
 		}
+		// Enforce the receive credit we advertised (buf_alloc - inflight,
+		// with inflight computed in modulo-2^32 arithmetic). A guest that
+		// ignores credit is speaking a broken protocol: drop this packet (never
+		// partially buffer it) and answer RST so the connection tears down
+		// instead of growing rxBuf without bound. Also apply an absolute byte
+		// backstop independent of the credit counters.
+		inflight := conn.rxRecvCnt - conn.ourFwdCnt
+		if uint64(inflight)+uint64(len(payload)) > uint64(conn.ourBufAlloc) ||
+			len(conn.rxBuf)+len(payload) > vsockMaxRxBufBytes {
+			return d.abortConnLocked(conn, ErrVsockCreditExceeded, hdr)
+		}
 		conn.rxBuf = append(conn.rxBuf, payload...)
+		conn.rxRecvCnt += uint32(len(payload))
 		conn.cond.Broadcast()
 	case VsockOpShutdown:
 		if hdr.Flags&VsockShutdownSend != 0 {
@@ -411,7 +561,11 @@ func (d *VsockDevice) Dial(ctx context.Context, port uint32) (net.Conn, error) {
 	req := d.makePacketLocked(localPort, port, VsockOpRequest, 0, nil)
 	req.hdr.BufAlloc = conn.ourBufAlloc
 	req.hdr.FwdCnt = conn.ourFwdCnt
-	d.pendingRx = append(d.pendingRx, req)
+	if !d.enqueuePendingRxLocked(req) {
+		delete(d.conns, localPort)
+		d.mu.Unlock()
+		return nil, errors.New("vsock: pending RX queue full")
+	}
 	d.flushAndRaiseLocked()
 	// If the request could not be handed to the guest yet (no RX buffers),
 	// withdraw it and report not-ready rather than stalling the whole dial
@@ -420,6 +574,13 @@ func (d *VsockDevice) Dial(ctx context.Context, port uint32) (net.Conn, error) {
 	for i, p := range d.pendingRx {
 		if p == req {
 			d.pendingRx = append(d.pendingRx[:i], d.pendingRx[i+1:]...)
+			d.pendingRxBytes -= len(p.payload)
+			if d.pendingRxBytes < 0 {
+				d.pendingRxBytes = 0
+			}
+			if len(d.pendingRx) == 0 {
+				d.pendingRx = nil
+			}
 			stillPending = true
 			break
 		}
@@ -516,6 +677,7 @@ type VsockConn struct {
 
 	ourBufAlloc          uint32
 	ourFwdCnt            uint32
+	rxRecvCnt            uint32
 	lastCreditAdvertised uint32
 
 	rxBuf     []byte // guest -> host bytes not yet read by the application
@@ -600,12 +762,18 @@ func (c *VsockConn) Read(p []byte) (int, error) {
 		if len(c.rxBuf) > 0 {
 			n := copy(p, c.rxBuf)
 			c.rxBuf = c.rxBuf[n:]
+			if len(c.rxBuf) == 0 {
+				// Release the backing array once drained instead of keeping
+				// a grown buffer pinned on the connection forever.
+				c.rxBuf = nil
+			}
 			c.ourFwdCnt += uint32(n)
 			if c.ourFwdCnt-c.lastCreditAdvertised >= vsockCreditThreshold {
-				c.lastCreditAdvertised = c.ourFwdCnt
-				p := d.makePacketLocked(c.localPort, c.guestPort, VsockOpCreditUpdate, 0, nil)
-				p.hdr.FwdCnt = c.ourFwdCnt
-				d.pendingRx = append(d.pendingRx, p)
+				pkt := d.makePacketLocked(c.localPort, c.guestPort, VsockOpCreditUpdate, 0, nil)
+				pkt.hdr.FwdCnt = c.ourFwdCnt
+				if d.enqueuePendingRxLocked(pkt) {
+					c.lastCreditAdvertised = c.ourFwdCnt
+				}
 				d.flushAndRaiseLocked()
 			}
 			return n, nil
@@ -681,37 +849,61 @@ func (c *VsockConn) Write(p []byte) (int, error) {
 }
 
 // flushTxLocked encodes pending host->guest bytes into RW packets subject to
-// the guest's advertised credit. Caller holds d.mu.
+// the guest's advertised credit and the bounded pendingRx queue. Caller holds
+// d.mu.
 func (c *VsockConn) flushTxLocked(d *VsockDevice) {
 	if c.state != vsockEstablished {
 		return
 	}
 	for len(c.txPending) > 0 {
-		inflight := int64(c.txSent) - int64(c.peerFwdCnt)
-		if inflight < 0 {
-			inflight = 0
-		}
-		credit := int64(c.peerBufAlloc) - inflight
-		if credit <= 0 {
+		// All credit arithmetic is modulo-2^32: txSent and peerFwdCnt wrap
+		// over the lifetime of a stream (after 4 GiB) and the unsigned
+		// difference is the true number of bytes in flight across the wrap.
+		inflight := c.txSent - c.peerFwdCnt
+		if inflight >= c.peerBufAlloc {
 			return
 		}
-		n := len(c.txPending)
-		if int64(n) > credit {
-			n = int(credit)
+		credit := c.peerBufAlloc - inflight
+		n := uint32(len(c.txPending))
+		if n > credit {
+			n = credit
 		}
-		if n > vsockMaxRWChunk {
-			n = vsockMaxRWChunk
+		if n > uint32(vsockMaxRWChunk) {
+			n = uint32(vsockMaxRWChunk)
 		}
-		if n <= 0 {
+		// Do not move bytes out of txPending faster than pendingRx can hold
+		// them: otherwise a huge advertised guest buf_alloc plus withheld RX
+		// buffers would drain txPending into pendingRx and bypass the 512 KiB
+		// Write buffer cap. Leave the remainder in txPending (and let Write
+		// block) when pendingRx is full.
+		if len(d.pendingRx) >= vsockMaxPendingRxPackets {
+			return
+		}
+		room := vsockMaxPendingRxBytes - d.pendingRxBytes
+		if room <= 0 {
+			return
+		}
+		if int(n) > room {
+			n = uint32(room)
+		}
+		if n == 0 {
 			return
 		}
 		payload := append([]byte(nil), c.txPending[:n]...)
 		c.txPending = c.txPending[n:]
-		c.txSent += uint32(n)
+		if len(c.txPending) == 0 {
+			c.txPending = nil
+		}
+		c.txSent += n
 		pkt := d.makePacketLocked(c.localPort, c.guestPort, VsockOpRW, 0, payload)
 		pkt.hdr.BufAlloc = c.ourBufAlloc
 		pkt.hdr.FwdCnt = c.ourFwdCnt
-		d.pendingRx = append(d.pendingRx, pkt)
+		if !d.enqueuePendingRxLocked(pkt) {
+			// Space was checked above under the same lock; this is a defensive
+			// rollback and should not happen.
+			c.txSent -= n
+			return
+		}
 	}
 	// Avoid a spurious wakeup-only IRQ when there was nothing to send.
 	if len(c.txPending) == 0 {
@@ -738,9 +930,13 @@ func (c *VsockConn) Close() error {
 		p := d.makePacketLocked(c.localPort, c.guestPort, VsockOpShutdown, VsockShutdownRcv|VsockShutdownSend, nil)
 		p.hdr.BufAlloc = c.ourBufAlloc
 		p.hdr.FwdCnt = c.ourFwdCnt
-		d.pendingRx = append(d.pendingRx, p)
+		// Best-effort notification: drop if the guest has stopped draining
+		// its RX queue (the connection is localClosed anyway).
+		_ = d.enqueuePendingRxLocked(p)
 		d.flushAndRaiseLocked()
 	}
+	c.rxBuf = nil
+	c.txPending = nil
 	c.cond.Broadcast()
 	d.mu.Unlock()
 	return nil

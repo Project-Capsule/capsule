@@ -130,6 +130,7 @@ type Machine struct {
 	ninePs     []*virtio.NinePDevice
 	virtioFS   []*virtio.VirtioFSDevice
 	uarts      [4]*uart.UART
+	serialSink *uart.AsyncWriter
 
 	pioMu     sync.Mutex
 	cmosIndex byte
@@ -335,6 +336,15 @@ func (m *Machine) setup() error {
 	serialOut := m.cfg.Serial
 	if serialOut == nil {
 		serialOut = io.Discard
+	} else {
+		// UART PIO writes run synchronously on the vCPU thread under pioMu.
+		// Route the configured sink through a bounded async queue so a guest
+		// console flood never blocks PIO on file I/O and costs bounded work;
+		// chunks are dropped when the queue is full (diagnostics are
+		// best-effort).
+		sink := uart.NewAsyncWriter(serialOut)
+		m.serialSink = sink
+		serialOut = sink
 	}
 	m.uarts[0] = uart.New(serialOut, func() { m.pulseIRQ(4) })
 	m.uarts[1] = uart.New(io.Discard, func() { m.pulseIRQ(3) })
@@ -791,6 +801,9 @@ func (m *Machine) closeResources() {
 			if u != nil {
 				u.Flush()
 			}
+		}
+		if m.serialSink != nil {
+			_ = m.serialSink.Close()
 		}
 		for _, v := range m.vcpus {
 			if v.k != nil {

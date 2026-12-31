@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,16 +46,103 @@ import (
 // virtio-fs O_PATH plan does long-term) would need an interface beyond p9's
 // File, so metadata refreshes remain path-based but confined.
 
+// Per-connection 9p resource caps enforced by Capsule's backend (the p9
+// dependency's fid map and the fds held by opened files are otherwise
+// unbounded for the connection's lifetime). A rootfs VM needs far fewer than
+// these limits in normal operation; hitting them is a clean ENFILE/EMFILE
+// error rather than capsuled's RLIMIT_NOFILE exhaustion.
+const (
+	ninePMaxFids      = 4096
+	ninePMaxOpenFiles = 1024
+)
+
+// p9Limits is shared by every confinedP9File belonging to one 9p connection
+// (one confinedP9Attacher/server). Each live confinedP9File corresponds to a
+// fid or to a temporary walk result that the server will close; each
+// l.opened file is one host fd.
+type p9Limits struct {
+	mu           sync.Mutex
+	liveFids     int
+	openFiles    int
+	maxFids      int
+	maxOpenFiles int
+}
+
+func newP9Limits(maxFids, maxOpenFiles int) *p9Limits {
+	return &p9Limits{maxFids: maxFids, maxOpenFiles: maxOpenFiles}
+}
+
+func (l *p9Limits) acquireFid() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.liveFids >= l.maxFids {
+		return false
+	}
+	l.liveFids++
+	return true
+}
+
+func (l *p9Limits) releaseFid() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.liveFids > 0 {
+		l.liveFids--
+	}
+	l.mu.Unlock()
+}
+
+func (l *p9Limits) acquireOpen() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.openFiles >= l.maxOpenFiles {
+		return false
+	}
+	l.openFiles++
+	return true
+}
+
+func (l *p9Limits) releaseOpen() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.openFiles > 0 {
+		l.openFiles--
+	}
+	l.mu.Unlock()
+}
+
 type confinedP9Attacher struct {
-	dir string
+	dir    string
+	limits *p9Limits
+}
+
+func (a *confinedP9Attacher) setLimits() *p9Limits {
+	if a.limits == nil {
+		a.limits = newP9Limits(ninePMaxFids, ninePMaxOpenFiles)
+	}
+	return a.limits
 }
 
 func (a *confinedP9Attacher) Attach() (p9.File, error) {
+	limits := a.setLimits()
 	root, err := openConfinedRoot(a.dir)
 	if err != nil {
 		return nil, p9Err(err)
 	}
-	return &confinedP9File{root: root, rel: "", ownRoot: true}, nil
+	if !limits.acquireFid() {
+		_ = root.close()
+		return nil, p9linux.ENFILE
+	}
+	return &confinedP9File{root: root, rel: "", ownRoot: true, limits: limits}, nil
 }
 
 type confinedP9File struct {
@@ -63,6 +151,8 @@ type confinedP9File struct {
 	rel     string
 	ownRoot bool
 	opened  *os.File
+	limits  *p9Limits
+	closed  bool
 }
 
 var _ p9.File = (*confinedP9File)(nil)
@@ -139,7 +229,10 @@ func p9Attr(st confinedStat) p9.Attr {
 
 func (l *confinedP9File) Walk(names []string) ([]p9.QID, p9.File, error) {
 	if len(names) == 0 {
-		return nil, &confinedP9File{root: l.root, rel: l.rel}, nil
+		if !l.limits.acquireFid() {
+			return nil, nil, p9linux.ENFILE
+		}
+		return nil, &confinedP9File{root: l.root, rel: l.rel, limits: l.limits}, nil
 	}
 	rel := l.rel
 	var qids []p9.QID
@@ -158,7 +251,10 @@ func (l *confinedP9File) Walk(names []string) ([]p9.QID, p9.File, error) {
 		qids = append(qids, p9QID(st))
 		rel = child
 	}
-	return qids, &confinedP9File{root: l.root, rel: rel}, nil
+	if !l.limits.acquireFid() {
+		return nil, nil, p9linux.ENFILE
+	}
+	return qids, &confinedP9File{root: l.root, rel: rel, limits: l.limits}, nil
 }
 
 func (l *confinedP9File) StatFS() (p9.FSStat, error) {
@@ -226,10 +322,15 @@ func (l *confinedP9File) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 }
 
 func (l *confinedP9File) Close() error {
+	if l.closed {
+		return nil
+	}
+	l.closed = true
 	var err error
 	if l.opened != nil {
 		err = l.opened.Close()
 		l.opened = nil
+		l.limits.releaseOpen()
 	}
 	if l.ownRoot && l.root != nil {
 		if cerr := l.root.close(); err == nil {
@@ -237,6 +338,7 @@ func (l *confinedP9File) Close() error {
 		}
 		l.root = nil
 	}
+	l.limits.releaseFid()
 	return err
 }
 
@@ -244,19 +346,25 @@ func (l *confinedP9File) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	if l.opened != nil {
 		return p9.QID{}, 0, p9linux.EBUSY
 	}
+	if !l.limits.acquireOpen() {
+		return p9.QID{}, 0, p9linux.EMFILE
+	}
 	flags := mapOpenFlags(uint32(mode)) | unix.O_CLOEXEC
 	fd, err := l.root.openRel(l.rel, flags, 0)
 	if err != nil {
+		l.limits.releaseOpen()
 		return p9.QID{}, 0, p9Err(err)
 	}
 	f := os.NewFile(uintptr(fd), l.rel)
 	if f == nil {
 		_ = unix.Close(fd)
+		l.limits.releaseOpen()
 		return p9.QID{}, 0, p9linux.EBADF
 	}
 	st, err := statFromFD(fd)
 	if err != nil {
 		_ = f.Close()
+		l.limits.releaseOpen()
 		return p9.QID{}, 0, p9Err(err)
 	}
 	l.opened = f
@@ -321,27 +429,42 @@ func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.F
 	if !ok {
 		return nil, p9.QID{}, 0, p9linux.EINVAL
 	}
+	if !l.limits.acquireFid() {
+		return nil, p9.QID{}, 0, p9linux.ENFILE
+	}
+	if !l.limits.acquireOpen() {
+		l.limits.releaseFid()
+		return nil, p9.QID{}, 0, p9linux.EMFILE
+	}
 	dirFD, err := l.root.openDir(l.rel)
 	if err != nil {
+		l.limits.releaseOpen()
+		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
 	}
 	flags := mapOpenFlags(uint32(mode)) | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Openat(dirFD, name, flags, uint32(permissions&07777))
 	_ = unix.Close(dirFD)
 	if err != nil {
+		l.limits.releaseOpen()
+		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
 	}
 	f := os.NewFile(uintptr(fd), newRel)
 	if f == nil {
 		_ = unix.Close(fd)
+		l.limits.releaseOpen()
+		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9linux.EBADF
 	}
 	st, err := statFromFD(fd)
 	if err != nil {
 		_ = f.Close()
+		l.limits.releaseOpen()
+		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
 	}
-	nf := &confinedP9File{root: l.root, rel: newRel, opened: f}
+	nf := &confinedP9File{root: l.root, rel: newRel, opened: f, limits: l.limits}
 	return nf, p9QID(st), 0, nil
 }
 

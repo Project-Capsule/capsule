@@ -117,7 +117,10 @@ func TestNetDeviceTXAndRX(t *testing.T) {
 	backend.frames <- guestFrame
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if binaryLittleU16(mem, 0x3002) == 1 {
+		dev.mu.Lock()
+		used := binaryLittleU16(mem, 0x3002)
+		dev.mu.Unlock()
+		if used == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -125,12 +128,16 @@ func TestNetDeviceTXAndRX(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	dev.mu.Lock()
 	usedLen := binaryLittleU32(mem, 0x3008)
+	end := rxBuf + int(usedLen)
 	if int(usedLen) != VirtioNetHdrLen+len(guestFrame) {
+		dev.mu.Unlock()
 		t.Fatalf("RX used len = %d", usedLen)
 	}
-	end := rxBuf + int(usedLen)
-	if string(mem[rxBuf+VirtioNetHdrLen:end]) != string(guestFrame) {
-		t.Fatalf("RX frame = %x", mem[rxBuf+VirtioNetHdrLen:end])
+	rxFrame := string(mem[rxBuf+VirtioNetHdrLen : end])
+	dev.mu.Unlock()
+	if rxFrame != string(guestFrame) {
+		t.Fatalf("RX frame = %x", rxFrame)
 	}
 }

@@ -69,6 +69,8 @@ const (
 	fuseErrNotDir      = 20
 	fuseErrIsDir       = 21
 	fuseErrInval       = 22
+	fuseErrNoFile      = 23
+	fuseErrMFile       = 24
 	fuseErrNoSpc       = 28
 	fuseErrROFS        = 30
 	fuseErrNameTooLong = 36
@@ -94,6 +96,12 @@ const (
 // fuseAttrLen is sizeof(struct fuse_attr) on x86_64.
 const fuseAttrLen = 88
 
+// fuseMaxOpenHandles caps concurrently open file/dir handles per virtio-fs
+// device. Each handle owns a real host fd in capsuled; without a cap a guest
+// could open one file in a loop until EMFILE breaks every other workload and
+// the control API. Exceeding the cap returns EMFILE on OPEN/CREATE.
+const fuseMaxOpenHandles = 1024
+
 // fuseServer implements the host side of the FUSE protocol over a local
 // directory. It is pure Go and independent of the virtqueue transport so the
 // encode/decode logic can be unit-tested on any host.
@@ -107,6 +115,9 @@ type fuseServer struct {
 	nextID  uint64
 	nextFH  uint64
 	opens   map[uint64]*fuseOpen
+	// maxOpens is the per-server open-handle cap (fuseMaxOpenHandles in
+	// production; overridable in tests to avoid opening 1024 real fds).
+	maxOpens int
 }
 
 type fuseNode struct {
@@ -122,12 +133,13 @@ type fuseOpen struct {
 
 func newFuseServer(root string) *fuseServer {
 	s := &fuseServer{
-		root:   root,
-		nodes:  map[uint64]*fuseNode{},
-		paths:  map[string]uint64{},
-		nextID: 2,
-		nextFH: 1,
-		opens:  map[uint64]*fuseOpen{},
+		root:     root,
+		nodes:    map[uint64]*fuseNode{},
+		paths:    map[string]uint64{},
+		nextID:   2,
+		nextFH:   1,
+		opens:    map[uint64]*fuseOpen{},
+		maxOpens: fuseMaxOpenHandles,
 	}
 	s.nodes[1] = &fuseNode{id: 1, rel: ""}
 	s.paths[""] = 1
@@ -774,10 +786,23 @@ func (s *fuseServer) allocOpenLocked(rel string, file *os.File, isDir bool) uint
 	return fh
 }
 
+// openCapReachedLocked reports whether another open handle would exceed the
+// per-device cap. Caller holds s.mu.
+func (s *fuseServer) openCapReachedLocked() bool {
+	limit := s.maxOpens
+	if limit <= 0 {
+		limit = fuseMaxOpenHandles
+	}
+	return len(s.opens) >= limit
+}
+
 func (s *fuseServer) doOpen(nodeid uint64, isDir bool, in []byte) ([]byte, int32, bool) {
 	n, ok := s.nodeLocked(nodeid)
 	if !ok {
 		return nil, fuseErrNoEnt, false
+	}
+	if s.openCapReachedLocked() {
+		return nil, fuseErrMFile, false
 	}
 	var fd int
 	var err error
@@ -821,6 +846,9 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 	}
 	if len(in) < 16 {
 		return nil, fuseErrInval, false
+	}
+	if s.openCapReachedLocked() {
+		return nil, fuseErrMFile, false
 	}
 	mode := binary.LittleEndian.Uint32(in[4:8]) & 07777
 	name := cstring(in[16:])
@@ -1148,6 +1176,10 @@ func errnoFor(err error) int32 {
 		return fuseErrNotSup
 	case errors.Is(err, syscall.ENOTSUP):
 		return fuseErrNotSup
+	case errors.Is(err, syscall.EMFILE):
+		return fuseErrMFile
+	case errors.Is(err, syscall.ENFILE):
+		return fuseErrNoFile
 	default:
 		return fuseErrIO
 	}
