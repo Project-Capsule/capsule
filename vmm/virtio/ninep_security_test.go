@@ -471,7 +471,7 @@ func ninePSetupQueue(mem []byte, dev *NinePDevice) {
 func TestNinePOversizedRequestRejectedBeforeAllocation(t *testing.T) {
 	root := t.TempDir()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root, 0, 0)
 	dev.Activate()
 	defer dev.Close()
 	ninePSetupQueue(mem, dev)
@@ -524,7 +524,7 @@ func TestNinePOversizedRequestRejectedBeforeAllocation(t *testing.T) {
 func TestNinePNegotiatedMsizeRejectsOversizedRequest(t *testing.T) {
 	root := t.TempDir()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root, 0, 0)
 	dev.Activate()
 	defer dev.Close()
 	ninePSetupQueue(mem, dev)
@@ -608,7 +608,7 @@ func TestNinePNegotiatedMsizeRejectsOversizedRequest(t *testing.T) {
 func TestNinePQueueByteCapRejectsNewRequest(t *testing.T) {
 	root := t.TempDir()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "tag", root)
+	dev := NewNinePDevice(SliceMemory(mem), "tag", root, 0, 0)
 	dev.Activate()
 	defer dev.Close()
 	dev.maxQueuedBytes = 4 // smaller than the minimal 9p message

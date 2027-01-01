@@ -89,6 +89,7 @@ const (
 	CapUserMemory         = 3
 	CapSetTSSAddr         = 4
 	CapMPState            = 14
+	CapNRVCPUs            = 4
 	CapPIT2               = 33
 	CapSetIdentityMapAddr = 37
 	CapX86DisableExits    = 143

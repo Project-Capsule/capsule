@@ -32,7 +32,7 @@ type ninePDeviceEnv struct {
 func newNinePDeviceEnv(t *testing.T, root string) *ninePDeviceEnv {
 	t.Helper()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root)
+	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root, 0, 0)
 	dev.Activate()
 	t.Cleanup(func() { _ = dev.Close() })
 	e := &ninePDeviceEnv{
@@ -421,7 +421,7 @@ func TestNinePCloseBoundedUnderWedgedServer(t *testing.T) {
 
 	root := t.TempDir()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root)
+	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root, 0, 0)
 	dev.Activate()
 	q := dev.Queues()[0]
 	configureQueue(q, 8, 0x1000, 0x2000, 0x3000)

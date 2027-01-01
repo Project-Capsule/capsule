@@ -24,3 +24,13 @@ func newNinePServerWithLimits(dir string, maxFids, maxOpen int) *p9.Server {
 		limits: newP9Limits(maxFids, maxOpen),
 	})
 }
+
+// newNinePServerWithQuota is newNinePServer with share byte/inode caps
+// (finding 14); zero caps select the package defaults.
+func newNinePServerWithQuota(dir string, maxBytes, maxInodes uint64) *p9.Server {
+	return p9.NewServer(&confinedP9Attacher{
+		dir:    dir,
+		limits: newP9Limits(ninePMaxFids, ninePMaxOpenFiles),
+		quota:  newShareQuota(maxBytes, maxInodes),
+	})
+}

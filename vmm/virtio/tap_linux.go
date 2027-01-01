@@ -78,6 +78,24 @@ func OpenTAP(name string) (*TAP, error) {
 	return &TAP{fd: fd}, nil
 }
 
+// NewTAPFromFD wraps an already-open TUN/TAP descriptor — the helper
+// process handoff, where the privileged orchestrator opens the TAP (or
+// creates it via TUNSETIFF) and the child receives the descriptor over
+// SCM_RIGHTS. The fd must already be bound to the interface.
+func NewTAPFromFD(fd int) *TAP {
+	return &TAP{fd: fd}
+}
+
+// RawFD exposes the underlying tun fd (helper-process handoff).
+func (t *TAP) RawFD() int {
+	if t == nil {
+		return -1
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.fd
+}
+
 // ReadFrame reads one raw Ethernet frame. It polls with short timeouts so a
 // concurrent Close can unblock it promptly.
 //

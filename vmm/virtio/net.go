@@ -350,7 +350,15 @@ const netTxNotifyLimit = 256
 
 // extractTxFrameLocked pulls the Ethernet payload out of a popped TX chain.
 // Caller holds n.mu. Returns the frame to write to the backend, or nil when
-// the chain is completed without one (malformed, oversized or a runt).
+// the chain is completed without one (malformed, oversized, a runt, or a
+// spoofed source MAC).
+//
+// Source-MAC pinning (finding 18, in-engine half): a guest that transmits
+// with a source MAC other than its configured address is impersonating
+// another workload on the bridge. The kernel-side nftables/ebtables filters
+// enforce this at the bridge too; enforcing here keeps the guarantee even
+// on hosts where no filtering tool exists. Ethernet is lossy: the frame is
+// dropped silently, exactly like an oversized frame.
 func extractTxFrameLocked(n *NetDevice, chain *Chain, popErr error) []byte {
 	if popErr != nil {
 		return nil
@@ -368,6 +376,13 @@ func extractTxFrameLocked(n *NetDevice, chain *Chain, popErr error) []byte {
 	// Drop runts (<14 bytes) and anything over the advertised MTU+Ethernet
 	// header before handing it to the host TAP.
 	if len(frame) < netMinFrameLen || len(frame) > netMaxFrameLen {
+		return nil
+	}
+	// Source-MAC pin: the configured device MAC is the VM's identity on
+	// the bridge (the same value the L2 filters pin host-side).
+	src := frame[6:12]
+	if src[0] != n.mac[0] || src[1] != n.mac[1] || src[2] != n.mac[2] ||
+		src[3] != n.mac[3] || src[4] != n.mac[4] || src[5] != n.mac[5] {
 		return nil
 	}
 	return frame

@@ -69,6 +69,35 @@ func (r *confinedRoot) openRel(rel string, flags int, perm uint32) (int, error) 
 	return fd, nil
 }
 
+// statfsInfo is a platform-neutral snapshot of a filesystem's statfs
+// numbers, used by the share backends to report honest STATFS values
+// (finding 14). All counts are in BSize blocks/files.
+type statfsInfo struct {
+	Blocks uint64
+	BFree  uint64
+	BAvail uint64
+	Files  uint64
+	FFree  uint64
+	BSize  uint32
+}
+
+// statfs returns the filesystem numbers for the share's backing filesystem,
+// taken through the root dirfd so the call is pinned to the opened share.
+func (r *confinedRoot) statfs() (statfsInfo, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(r.fd, &st); err != nil {
+		return statfsInfo{}, err
+	}
+	return statfsInfo{
+		Blocks: uint64(st.Blocks),
+		BFree:  uint64(st.Bfree),
+		BAvail: uint64(st.Bavail),
+		Files:  uint64(st.Files),
+		FFree:  uint64(st.Ffree),
+		BSize:  uint32(st.Bsize),
+	}, nil
+}
+
 func statFromUnix(st *unix.Stat_t) confinedStat {
 	return confinedStat{
 		Mode:    unixModeToOS(uint32(st.Mode)),

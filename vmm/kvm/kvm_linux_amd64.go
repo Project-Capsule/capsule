@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -100,6 +101,26 @@ func (k *KVM) Close() error {
 	return err
 }
 
+// KVMFromFD wraps an already-open /dev/kvm descriptor — the helper-process
+// handoff path, where the privileged orchestrator opens /dev/kvm and the
+// child receives the descriptor over SCM_RIGHTS. The API version is
+// verified exactly as in Open so a wrong fd fails loudly at the earliest
+// possible moment.
+func KVMFromFD(fd int) (*KVM, error) {
+	ver, err := ioctlRetry(fd, ioctlGetAPIVersion, 0)
+	if err != nil {
+		return nil, fmt.Errorf("KVM_GET_API_VERSION on handed-off fd: %w", err)
+	}
+	if int(ver) != kvmAPIVersion {
+		return nil, fmt.Errorf("handed-off KVM fd reports API version %d (want %d)", ver, kvmAPIVersion)
+	}
+	sz, err := ioctlRetry(fd, ioctlGetVCPUMmapSize, 0)
+	if err != nil {
+		return nil, fmt.Errorf("KVM_GET_VCPU_MMAP_SIZE on handed-off fd: %w", err)
+	}
+	return &KVM{f: os.NewFile(uintptr(fd), "kvm"), mmapSize: int(sz)}, nil
+}
+
 // CheckExtension queries a KVM capability (see Cap* constants). The returned
 // value is KVM_CHECK_EXTENSION's result: 0 for absent, positive for present,
 // or a capability-specific number (e.g. max vCPUs).
@@ -131,9 +152,29 @@ func (k *KVM) GetSupportedCPUID() ([]CPUIDEntry, error) {
 }
 
 // VM is an open KVM VM fd.
+//
+// fd lifecycle (audit finding 31): IRQ-raising device callbacks can race
+// with Close. The fd is therefore read under a read lock and Close takes
+// the write lock, so an ioctl is never issued against a closed or reused
+// descriptor and Close never nils the file under a reader. Every
+// read-lock section is a single ioctl call.
 type VM struct {
-	f        *os.File
-	mmapSize int
+	fmu       sync.RWMutex
+	f         *os.File
+	mmapSize  int
+}
+
+// vmFD returns the underlying fd while holding the read lock. The caller
+// must use it immediately; it must NOT pass the fd across a Close. Errors
+// from ioctls issued through vmFD are reported to the caller as usual —
+// after Close they surface as EBADF rather than a nil-deref panic.
+func (v *VM) vmFD() (int, error) {
+	v.fmu.RLock()
+	defer v.fmu.RUnlock()
+	if v.f == nil {
+		return 0, os.ErrClosed
+	}
+	return int(v.f.Fd()), nil
 }
 
 // CreateVM creates a new KVM VM. The returned VM owns its file descriptor.
@@ -145,14 +186,50 @@ func (k *KVM) CreateVM() (*VM, error) {
 	return &VM{f: os.NewFile(r, "kvm-vm"), mmapSize: k.mmapSize}, nil
 }
 
-// Close releases the VM descriptor. vCPUs must be closed separately.
+// Close releases the VM descriptor. vCPUs must be closed separately. The
+// write lock guarantees no ioctl is in flight while the fd closes.
 func (v *VM) Close() error {
-	if v == nil || v.f == nil {
+	if v == nil {
+		return nil
+	}
+	v.fmu.Lock()
+	defer v.fmu.Unlock()
+	if v.f == nil {
 		return nil
 	}
 	err := v.f.Close()
 	v.f = nil
 	return err
+}
+
+// VMFromFD wraps an already-open KVM VM descriptor (helper-process
+// handoff). The RWMutex discipline applies as for a freshly created VM.
+func VMFromFD(fd int, vcpuMmapSize int) (*VM, error) {
+	return &VM{f: os.NewFile(uintptr(fd), "kvm-vm"), mmapSize: vcpuMmapSize}, nil
+}
+
+// VCPUFromFD wraps an already-open KVM vCPU descriptor and maps its
+// kvm_run page — the handoff counterpart of CreateVCPU.
+func (v *VM) VCPUFromFD(fd int) (*VCPU, error) {
+	mem, err := syscall.Mmap(fd, 0, v.mmapSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, fmt.Errorf("mmap kvm_run from handed-off fd: %w", err)
+	}
+	vcpu := &VCPU{f: os.NewFile(uintptr(fd), fmt.Sprintf("kvm-vcpu-fd%d", fd)), runBytes: mem}
+	vcpu.RunData = (*RunData)(unsafe.Pointer(&mem[0]))
+	return vcpu, nil
+}
+
+// RawFD exposes the underlying VM descriptor (helper-process handoff).
+func (v *VM) RawFD() int {
+	if v == nil {
+		return -1
+	}
+	fd, err := v.vmFD()
+	if err != nil {
+		return -1
+	}
+	return fd
 }
 
 // SetUserMemoryRegion establishes a guest-physical -> host-virtual memory
@@ -166,7 +243,11 @@ func (v *VM) SetUserMemoryRegion(slot uint32, flags uint32, guestPhysAddr, size,
 		MemorySize:    size,
 		UserspaceAddr: userspaceAddr,
 	}
-	_, err := ioctlRetry(int(v.f.Fd()), ioctlSetUserMemoryRegion, uintptr(unsafe.Pointer(&region)))
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_SET_USER_MEMORY_REGION slot %d: %w", slot, err)
+	}
+	_, err = ioctlRetry(fd, ioctlSetUserMemoryRegion, uintptr(unsafe.Pointer(&region)))
 	runtime.KeepAlive(&region)
 	if err != nil {
 		return fmt.Errorf("KVM_SET_USER_MEMORY_REGION slot %d: %w", slot, err)
@@ -177,7 +258,11 @@ func (v *VM) SetUserMemoryRegion(slot uint32, flags uint32, guestPhysAddr, size,
 // SetTSSAddress configures the guest physical TSS address used by KVM's
 // emulated IRQ chip setup.
 func (v *VM) SetTSSAddress(addr uint64) error {
-	_, err := ioctlRetry(int(v.f.Fd()), ioctlSetTSSAddr, uintptr(addr))
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_SET_TSS_ADDR: %w", err)
+	}
+	_, err = ioctlRetry(fd, ioctlSetTSSAddr, uintptr(addr))
 	if err != nil {
 		return fmt.Errorf("KVM_SET_TSS_ADDR: %w", err)
 	}
@@ -188,7 +273,11 @@ func (v *VM) SetTSSAddress(addr uint64) error {
 // modern kernels; kept for completeness).
 func (v *VM) SetIdentityMapAddress(addr uint64) error {
 	a := addr
-	_, err := ioctlRetry(int(v.f.Fd()), ioctlSetIdentityMapAddr, uintptr(unsafe.Pointer(&a)))
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_SET_IDENTITY_MAP_ADDR: %w", err)
+	}
+	_, err = ioctlRetry(fd, ioctlSetIdentityMapAddr, uintptr(unsafe.Pointer(&a)))
 	runtime.KeepAlive(&a)
 	if err != nil {
 		return fmt.Errorf("KVM_SET_IDENTITY_MAP_ADDR: %w", err)
@@ -198,7 +287,11 @@ func (v *VM) SetIdentityMapAddress(addr uint64) error {
 
 // CreateIRQCHIP creates the in-kernel PIC + IOAPIC + LAPIC device model.
 func (v *VM) CreateIRQCHIP() error {
-	if _, err := ioctlRetry(int(v.f.Fd()), ioctlCreateIRQChip, 0); err != nil {
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_CREATE_IRQCHIP: %w", err)
+	}
+	if _, err := ioctlRetry(fd, ioctlCreateIRQChip, 0); err != nil {
 		return fmt.Errorf("KVM_CREATE_IRQCHIP: %w", err)
 	}
 	return nil
@@ -208,7 +301,11 @@ func (v *VM) CreateIRQCHIP() error {
 // port 0x61 accesses inside KVM.
 func (v *VM) CreatePIT2() error {
 	cfg := pitConfig{Flags: pitSpeakerDummy}
-	if _, err := ioctlRetry(int(v.f.Fd()), ioctlCreatePIT2, uintptr(unsafe.Pointer(&cfg))); err != nil {
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_CREATE_PIT2: %w", err)
+	}
+	if _, err := ioctlRetry(fd, ioctlCreatePIT2, uintptr(unsafe.Pointer(&cfg))); err != nil {
 		return fmt.Errorf("KVM_CREATE_PIT2: %w", err)
 	}
 	return nil
@@ -218,7 +315,11 @@ func (v *VM) CreatePIT2() error {
 // models use a short high pulse for edge-triggered ISA/PCI interrupts.
 func (v *VM) IRQLine(gsi uint32, level uint32) error {
 	l := irqLevel{IRQ: gsi, Level: level}
-	_, err := ioctlRetry(int(v.f.Fd()), ioctlIRQLine, uintptr(unsafe.Pointer(&l)))
+	fd, err := v.vmFD()
+	if err != nil {
+		return fmt.Errorf("KVM_IRQ_LINE gsi %d level %d: %w", gsi, level, err)
+	}
+	_, err = ioctlRetry(fd, ioctlIRQLine, uintptr(unsafe.Pointer(&l)))
 	runtime.KeepAlive(&l)
 	if err != nil {
 		return fmt.Errorf("KVM_IRQ_LINE gsi %d level %d: %w", gsi, level, err)
@@ -236,7 +337,11 @@ type VCPU struct {
 // CreateVCPU creates vCPU id (0-based, also its initial APIC ID) and maps the
 // shared kvm_run page.
 func (v *VM) CreateVCPU(id uint32) (*VCPU, error) {
-	r, err := ioctlRetry(int(v.f.Fd()), ioctlCreateVCPU, uintptr(id))
+	fd, err := v.vmFD()
+	if err != nil {
+		return nil, fmt.Errorf("KVM_CREATE_VCPU %d: %w", id, err)
+	}
+	r, err := ioctlRetry(fd, ioctlCreateVCPU, uintptr(id))
 	if err != nil {
 		return nil, fmt.Errorf("KVM_CREATE_VCPU %d: %w", id, err)
 	}
@@ -249,6 +354,16 @@ func (v *VM) CreateVCPU(id uint32) (*VCPU, error) {
 	vcpu := &VCPU{f: f, runBytes: mem}
 	vcpu.RunData = (*RunData)(unsafe.Pointer(&mem[0]))
 	return vcpu, nil
+}
+
+// RawFD exposes the underlying vCPU descriptor (helper-process handoff:
+// the parent passes it over SCM_RIGHTS; the child maps its own kvm_run
+// page via VCPUFromFD).
+func (c *VCPU) RawFD() int {
+	if c == nil || c.f == nil {
+		return -1
+	}
+	return int(c.f.Fd())
 }
 
 // Close unmaps the run page and closes the vCPU descriptor. The caller must

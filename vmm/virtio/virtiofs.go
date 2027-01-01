@@ -28,14 +28,16 @@ type VirtioFSDevice struct {
 }
 
 // NewVirtioFSDevice creates a virtio-fs device exporting root under mountTag.
-func NewVirtioFSDevice(mem Memory, mountTag, root string) *VirtioFSDevice {
+// maxBytes/maxInodes are the share's byte/inode caps (finding 14); zero
+// selects the package defaults (8 GiB / 100k inodes).
+func NewVirtioFSDevice(mem Memory, mountTag, root string, maxBytes, maxInodes uint64) *VirtioFSDevice {
 	return &VirtioFSDevice{
 		mem:    mem,
 		tag:    mountTag,
 		root:   root,
 		hiprio: NewQueue(64, mem),
 		req:    NewQueue(256, mem),
-		server: newFuseServer(root),
+		server: newFuseServerQuota(root, maxBytes, maxInodes),
 	}
 }
 
@@ -77,10 +79,18 @@ func (d *VirtioFSDevice) Reset() {
 	d.mu.Lock()
 	// Closing the old server releases its root dirfd and any open file
 	// handles instead of leaking them across a guest reset.
-	if d.server != nil {
-		d.server.close()
+	old := d.server
+	if old != nil {
+		old.close()
 	}
-	d.server = newFuseServer(d.root)
+	d.server = newFuseServerQuota(d.root, 0, 0)
+	if old != nil && old.quota != nil {
+		// Keep the SAME quota object across resets: its counters reflect
+		// files that still exist in the share (close does not release
+		// them), and a fresh counter would let a guest reset its way out
+		// of the byte cap (finding 14).
+		d.server.quota = old.quota
+	}
 	d.mu.Unlock()
 }
 

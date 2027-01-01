@@ -204,3 +204,38 @@ func readDirPage(fd int, startIndex int, continueFrom bool, maxEntries int) ([]r
 	}
 	return out, nil
 }
+
+// statfsInfo and confinedRoot.statfs are the darwin (host-test) mirror of
+// the Linux implementation in confine_linux.go: same shape, different
+// syscall struct. Only used by unit tests on this platform.
+type statfsInfo struct {
+	Blocks uint64
+	BFree  uint64
+	BAvail uint64
+	Files  uint64
+	FFree  uint64
+	BSize  uint32
+}
+
+func (r *confinedRoot) statfs() (statfsInfo, error) {
+	if r.root == nil {
+		return statfsInfo{}, syscall.EBADF
+	}
+	f, err := r.root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return statfsInfo{}, normalizeConfineErr(err)
+	}
+	defer f.Close()
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &st); err != nil {
+		return statfsInfo{}, err
+	}
+	return statfsInfo{
+		Blocks: uint64(st.Blocks),
+		BFree:  uint64(st.Bfree),
+		BAvail: uint64(st.Bavail),
+		Files:  uint64(st.Files),
+		FFree:  uint64(st.Ffree),
+		BSize:  st.Bsize,
+	}, nil
+}

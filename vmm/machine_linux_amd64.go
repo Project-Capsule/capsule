@@ -114,20 +114,41 @@ type mmioDevice struct {
 	t    *virtio.Transport
 }
 
+// probeKVMMaxVCPUs asks KVM for its per-VM vCPU limit (KVM_CAP_NR_VCPUS) so
+// admission control can reject a VM wider than the hypervisor allows
+// (finding 13). Returns 0 when /dev/kvm is not openable or the capability is
+// absent — admission then falls back to the host CPU count.
+func probeKVMMaxVCPUs() int {
+	k, err := kvm.Open("")
+	if err != nil {
+		return 0
+	}
+	defer k.Close()
+	n, err := k.CheckExtension(kvm.CapNRVCPUs)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func init() { kvmMaxVCPUsProbe = probeKVMMaxVCPUs }
+
 // Machine is a single in-process KVM microVM.
 type Machine struct {
 	cfg Config
 
-	started atomic.Bool
-	// stopping is set as soon as a stop (host requested or guest fault) is
-	// initiated; Running reports false from then on.
-	stopping atomic.Bool
-	done     chan struct{}
+	// lifecycle owns the idle→starting→running→stopping→stopped/failed
+	// state machine (finding 30). Running/Wait/Shutdown/Start all consult
+	// it; the vCPU run loops poll its lock-free stop mirror.
+	*lifecycle
 
-	mu        sync.Mutex
-	stopErr   error
-	waitErr   error
-	startOnce sync.Once
+	mu sync.Mutex
+
+	// vmPtr is the KVM VM fd holder read from IRQ-raising device
+	// callbacks (pulseIRQ) without the state mutex. It is nilled before
+	// the fd is closed so a racing device IRQ can never touch a closed or
+	// reused descriptor (finding 31).
+	vmPtr atomic.Pointer[kvm.VM]
 
 	kvm      *kvm.KVM
 	vm       *kvm.VM
@@ -149,6 +170,11 @@ type Machine struct {
 
 	vcpuWG    sync.WaitGroup
 	closeOnce sync.Once
+
+	// helperPtr holds the parent-side helper-process runtime in helper
+	// exec mode (nil in in-process mode). Atomic because Shutdown (any
+	// goroutine) and the spawning Start goroutine touch it concurrently.
+	helperPtr atomic.Pointer[helperRuntime]
 }
 
 // New validates cfg and returns a Machine that is ready to Start.
@@ -156,31 +182,78 @@ func New(cfg Config) (*Machine, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &Machine{cfg: cfg, done: make(chan struct{})}, nil
+	return &Machine{cfg: cfg, lifecycle: newLifecycle()}, nil
 }
 
 // Start allocates guest memory and devices, constructs the boot environment,
 // configures every vCPU, and launches the vCPU run loops. It returns once the
 // vCPUs are running (guest boot progress is observed through the serial log
 // and the guest vsock agent).
-func (m *Machine) Start() error {
-	m.mu.Lock()
-	if m.started.Load() || m.stopping.Load() {
-		m.mu.Unlock()
-		return errors.New("vmm: machine has already been started")
-	}
-	m.mu.Unlock()
-
-	if err := m.setup(); err != nil {
-		m.closeResources()
+//
+// Lifecycle contract (finding 30): a concurrent Start is rejected, a
+// Shutdown/Stop that arrives while setup is in flight aborts the setup and
+// tears the machine down, and a failed setup is terminal — the Machine
+// cannot be started again and the caller must create a new one.
+//
+// In ExecModeHelper the same lifecycle guards apply, but setup produces a
+// handoff bundle and the VM runs in a per-VM unprivileged child process
+// (see vmm/helper; the jailer replacement). sockDir is where the per-VM
+// vsock-bridge unix socket is created.
+func (m *Machine) Start(sockDir string) error {
+	if err := m.beginStart(); err != nil {
 		return err
 	}
-	m.started.Store(true)
+
+	if m.cfg.ExecMode == ExecModeHelper {
+		// Helper mode: privileged setup + spawn + handoff. The lifecycle
+		// state is driven by the control loop from here.
+		if err := m.startHelper(sockDir); err != nil {
+			// A failed spawn is terminal (same contract as a failed
+			// in-process setup: the caller creates a new Machine).
+			m.setupFailed(err)
+			return err
+		}
+		return nil
+	}
+
+	err := m.setup()
+	if m.setupAborted() {
+		// A stop was requested while setup ran: abandon it and finish the
+		// teardown the requester already asked for.
+		m.closeResources()
+		m.finishStopped(errStopDuringSetup)
+		if err == nil {
+			err = errStopDuringSetup
+		}
+		return err
+	}
+	if err != nil {
+		m.closeResources()
+		m.setupFailed(err)
+		return err
+	}
+	if !m.setupSucceeded() {
+		// A stop was requested between the last setup abort check and
+		// here. Nothing has run yet; close what setup built.
+		m.closeResources()
+		m.finishStopped(errStopDuringSetup)
+		return errStopDuringSetup
+	}
+
 	m.vcpuWG.Add(len(m.vcpus))
 	for _, v := range m.vcpus {
 		go m.runVCPU(v)
 	}
 	go m.finalize()
+	return nil
+}
+
+// setupCheckAbort is called between the long steps of setup so a stop
+// requested during boot aborts promptly instead of completing the VM.
+func (m *Machine) setupCheckAbort() error {
+	if m.stopRequested() {
+		return errStopDuringSetup
+	}
 	return nil
 }
 
@@ -196,6 +269,7 @@ func (m *Machine) setup() error {
 		return err
 	}
 	m.vm = vm
+	m.vmPtr.Store(vm)
 	if err := vm.SetTSSAddress(tssAddress); err != nil {
 		return err
 	}
@@ -205,6 +279,9 @@ func (m *Machine) setup() error {
 	if err := vm.CreatePIT2(); err != nil {
 		return err
 	}
+	if err := m.setupCheckAbort(); err != nil {
+		return err
+	}
 
 	total := m.cfg.MemoryMiB << 20
 	mem, err := unix.Mmap(-1, 0, int(total), unix.PROT_READ|unix.PROT_WRITE,
@@ -212,8 +289,7 @@ func (m *Machine) setup() error {
 	if err != nil {
 		return fmt.Errorf("vmm: allocate %d MiB guest memory: %w", m.cfg.MemoryMiB, err)
 	}
-	m.mem = mem
-	// Guest RAM contains every VM's secrets and TLS-key-adjacent memory in the
+	m.mem = mem	// Guest RAM contains every VM's secrets and TLS-key-adjacent memory in the
 	// capsuled address space. MADV_DONTFORK keeps it out of forked children
 	// (capsuled forks ip/iptables/containerd etc.), and MADV_DONTDUMP keeps it
 	// out of any core dump. Best-effort: older kernels may return EINVAL for
@@ -233,6 +309,9 @@ func (m *Machine) setup() error {
 	}
 	highSize := total - lowSize
 	m.guestMem = &guestMemory{data: mem, lowSize: lowSize, total: total}
+	if err := m.setupCheckAbort(); err != nil {
+		return err
+	}
 
 	baseAddr := uintptr(unsafe.Pointer(&mem[0]))
 	if err := vm.SetUserMemoryRegion(0, 0, 0, lowSize, uint64(baseAddr)); err != nil {
@@ -293,13 +372,16 @@ func (m *Machine) setup() error {
 	addDevice(m.vsockDev)
 
 	for _, sh := range m.cfg.Shares {
+		if err := m.setupCheckAbort(); err != nil {
+			return err
+		}
 		if sh.Transport == ShareVirtioFS {
-			vf := virtio.NewVirtioFSDevice(m.guestMem, sh.Tag, sh.Path)
+			vf := virtio.NewVirtioFSDevice(m.guestMem, sh.Tag, sh.Path, sh.MaxBytes, sh.MaxInodes)
 			m.virtioFS = append(m.virtioFS, vf)
 			addDevice(vf)
 			continue
 		}
-		np := virtio.NewNinePDevice(m.guestMem, sh.Tag, sh.Path)
+		np := virtio.NewNinePDevice(m.guestMem, sh.Tag, sh.Path, sh.MaxBytes, sh.MaxInodes)
 		np.SetPanicHandler(func(err error) { m.requestStop(err) })
 		m.ninePs = append(m.ninePs, np)
 		addDevice(np)
@@ -309,6 +391,9 @@ func (m *Machine) setup() error {
 	// tables into low RAM. The initramfs is placed just below the top of low
 	// RAM (2 MiB aligned) so it never overlaps the kernel's PT_LOAD segments.
 	lowMem := mem[:lowSize]
+	if err := m.setupCheckAbort(); err != nil {
+		return err
+	}
 	kinfo, err := engineboot.LoadKernelFileInfo(m.cfg.KernelPath, lowMem)
 	if err != nil {
 		return fmt.Errorf("vmm: load kernel %s: %w", m.cfg.KernelPath, err)
@@ -354,7 +439,18 @@ func (m *Machine) setup() error {
 		// console flood never blocks PIO on file I/O and costs bounded work;
 		// chunks are dropped when the queue is full (diagnostics are
 		// best-effort).
-		sink := uart.NewAsyncWriter(serialOut)
+		//
+		// When the sink is a real file (the normal case) it is additionally
+		// wrapped with the rolling size cap (CappedWriter): without it a
+		// guest `yes > /dev/ttyS0` would fill the /run tmpfs (audit finding
+		// 12). The wrapping lives HERE — engine setup, not the driver — so
+		// both execution modes get the identical guarantee, including the
+		// helper child writing to its handed-off serial fd.
+		capped := io.Writer(serialOut)
+		if f, ok := serialOut.(*os.File); ok {
+			capped = uart.NewCappedWriter(f, uart.SerialLogLimit)
+		}
+		sink := uart.NewAsyncWriter(capped)
 		m.serialSink = sink
 		serialOut = sink
 	}
@@ -372,6 +468,9 @@ func (m *Machine) setup() error {
 	entry := kinfo.Entry
 	gdt := engineboot.BootGDT()
 	for i := 0; i < m.cfg.VCPUs; i++ {
+		if err := m.setupCheckAbort(); err != nil {
+			return err
+		}
 		vc, err := vm.CreateVCPU(uint32(i))
 		if err != nil {
 			return err
@@ -385,19 +484,31 @@ func (m *Machine) setup() error {
 	return nil
 }
 
-// normalizeCPUID applies the small set of CPUID cleanups the boot path needs:
-// disable the architectural PMU leaf (avoids perf-MSR dependencies) and clear
-// FSRM (fast short rep movsb) for compatibility with older host models.
+// normalizeCPUID applies the CPUID cleanups the boot path needs:
+//   - disable the architectural PMU leaf and clear the virtualization
+//     extension bits (VMX/SVM, AMD perf-counter extensions) so nested
+//     virtualization and the PMU are never advertised even when the host
+//     kernel enables them (audit finding 32; logic in cpuid_mask.go);
+//   - clear FSRM (fast short rep movsb) for compatibility with older host
+//     models.
+//
+// Everything else passes through truthfully: this is capability masking, not
+// host-model hiding.
 func normalizeCPUID(entries []kvm.CPUIDEntry) []kvm.CPUIDEntry {
-	out := make([]kvm.CPUIDEntry, len(entries))
-	copy(out, entries)
-	for i := range out {
-		switch {
-		case out[i].Function == 0x0a:
-			out[i].EAX, out[i].EBX, out[i].ECX, out[i].EDX = 0, 0, 0, 0
-		case out[i].Function == 0x7 && out[i].Index == 0:
-			out[i].EDX &^= 1 << 4
+	portable := make([]cpuidLeaf, len(entries))
+	for i, e := range entries {
+		portable[i] = cpuidLeaf{Function: e.Function, Index: e.Index, EAX: e.EAX, EBX: e.EBX, ECX: e.ECX, EDX: e.EDX}
+	}
+	// FSRM clear (leaf 7 subleaf 0 EDX.4) on top of the capability mask.
+	masked := maskCPUIDEntries(portable)
+	for i := range masked {
+		if masked[i].Function == 0x7 && masked[i].Index == 0 {
+			masked[i].EDX &^= 1 << 4
 		}
+	}
+	out := make([]kvm.CPUIDEntry, len(masked))
+	for i, e := range masked {
+		out[i] = kvm.CPUIDEntry{Function: e.Function, Index: e.Index, EAX: e.EAX, EBX: e.EBX, ECX: e.ECX, EDX: e.EDX}
 	}
 	return out
 }
@@ -520,12 +631,20 @@ func openBlockDevice(b BlockDevice) (*os.File, uint64, error) {
 	return f, size, nil
 }
 
+// pulseIRQ raises and lowers a GSI. It is called from device goroutines and
+// vCPU exit handling, so it must never touch the VM fd after teardown starts
+// (finding 31): the pointer is nil'd before the fd is closed, and a stop in
+// progress short-circuits the call entirely.
 func (m *Machine) pulseIRQ(gsi uint32) {
-	if m.vm == nil {
+	if m.stopRequested() {
 		return
 	}
-	_ = m.vm.IRQLine(gsi, 1)
-	_ = m.vm.IRQLine(gsi, 0)
+	vm := m.vmPtr.Load()
+	if vm == nil {
+		return
+	}
+	_ = vm.IRQLine(gsi, 1)
+	_ = vm.IRQLine(gsi, 0)
 }
 
 func (m *Machine) runVCPU(v *vcpuHandle) {
@@ -548,24 +667,24 @@ func (m *Machine) runVCPU(v *vcpuHandle) {
 	defer v.tid.Store(0)
 
 	for {
-		if m.stopping.Load() {
+		if m.stopRequested() {
 			return
 		}
 		err := v.k.Run()
 		if err != nil {
 			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
-				if m.stopping.Load() {
+				if m.stopRequested() {
 					return
 				}
 				continue
 			}
-			if m.stopping.Load() {
+			if m.stopRequested() {
 				return
 			}
 			m.requestStop(fmt.Errorf("vmm: KVM_RUN: %w", err))
 			return
 		}
-		if m.stopping.Load() {
+		if m.stopRequested() {
 			return
 		}
 		switch reason := v.k.ExitReason(); reason {
@@ -760,12 +879,7 @@ func (m *Machine) cmosRead() byte {
 // requestStop records the first stop reason, asks every vCPU to leave
 // KVM_RUN (immediate_exit + SIGURG wakeup), and makes Running report false.
 func (m *Machine) requestStop(err error) {
-	m.mu.Lock()
-	if err != nil && m.stopErr == nil {
-		m.stopErr = err
-	}
-	first := !m.stopping.Swap(true)
-	m.mu.Unlock()
+	first := m.beginStop(err)
 	if !first {
 		return
 	}
@@ -786,24 +900,49 @@ func (m *Machine) finalize() {
 		if r := recover(); r != nil {
 			slog.Error("vmm: recovered finalize panic",
 				"panic", r, "stack", string(debug.Stack()))
-			m.mu.Lock()
-			if m.stopErr == nil {
-				m.stopErr = fmt.Errorf("vmm: finalize panic: %v", r)
-			}
-			m.mu.Unlock()
+			m.recordStopErr(fmt.Errorf("vmm: finalize panic: %v", r))
 		}
-		m.mu.Lock()
-		m.waitErr = m.stopErr
-		m.mu.Unlock()
-		m.stopping.Store(true)
-		close(m.done)
+		m.lifecycle.finished(nil)
 	}()
 	m.vcpuWG.Wait()
 	m.closeResources()
 }
 
+// closeResources releases everything the machine built, in a strict order
+// chosen to quiesce every guest-memory writer before the guest RAM mapping
+// is unmapped (finding 31):
+//
+//  1. The vCPU run loops are already gone (the caller waited on vcpuWG, or
+//     never started them on a failed setup). Guest-memory writes driven by
+//     exits cannot occur after this point.
+//  2. The vsock device is closed FIRST: its host-side connections are the
+//     writers most likely to still be alive (a gRPC stream draining while
+//     the guest dies). Close takes the device mutex — the same one every
+//     guest-memory write through the device serializes on — sets closed,
+//     wakes every blocked reader/writer, and drops queued packets. After
+//     Close returns, no path through the device can write guest memory:
+//     Dial/Activate are gated on the closed flag and every packet-producing
+//     path is under the device mutex.
+//  3. The net device is closed next, which stops its RX goroutine and waits
+//     for it (rxDone) before returning; that goroutine is the other
+//     asynchronous guest-memory writer.
+//  4. The remaining devices (9p, virtio-fs, block) close their worker
+//     goroutines; their guest-memory writes are guest-driven and
+//     vCPU-driven only, already quiesced.
+//  5. Only then are the vCPU/vm/kvm descriptors closed and the guest RAM
+//     mapping unmapped — the mem slice is never touched again after
+//     unmap, so a stale writer would be a use-after-unmap SIGSEGV rather
+//     than a recoverable error, which is why the writers above are
+//     explicitly waited on.
 func (m *Machine) closeResources() {
 	m.closeOnce.Do(func() {
+		// Detach the IRQ pulse target before anything is closed: device
+		// goroutines that outlive this call must not see a closed VM fd
+		// (finding 31).
+		m.vmPtr.Store(nil)
+		if m.vsockDev != nil {
+			_ = m.vsockDev.Close()
+		}
 		if m.netDev != nil {
 			_ = m.netDev.Close()
 		}
@@ -815,9 +954,6 @@ func (m *Machine) closeResources() {
 		}
 		for _, v := range m.virtioFS {
 			_ = v.Close()
-		}
-		if m.vsockDev != nil {
-			_ = m.vsockDev.Close()
 		}
 		for _, u := range m.uarts {
 			if u != nil {
@@ -845,49 +981,62 @@ func (m *Machine) closeResources() {
 	})
 }
 
-// Wait blocks until the machine stops (host Stop/Shutdown or guest failure)
-// and returns the guest-side failure reason, or nil after a clean Stop.
+// Wait blocks until the machine reaches a terminal state (host Stop/Shutdown,
+// guest failure, or a failed setup) and returns the failure reason, or nil
+// after a clean Stop. Calling Wait while Start is still setting up blocks
+// until that Start resolves (finding 30: a stop during setup is honored, not
+// dropped). Wait on a machine that was never started returns an error.
 func (m *Machine) Wait() error {
-	if !m.started.Load() {
+	if m.phase() == phaseIdle {
 		return errors.New("vmm: machine was not started")
 	}
-	<-m.done
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.waitErr
+	return m.lifecycle.wait()
 }
 
-// Running reports whether the machine has been started and has not begun
-// shutting down.
+// Running reports whether the machine is in the running phase: started, and
+// not shutting down.
 func (m *Machine) Running() bool {
-	return m.started.Load() && !m.stopping.Load()
+	return m.phase() == phaseRunning
+}
+
+// Phase returns the machine's lifecycle phase name
+// (idle/starting/running/stopping/stopped/failed).
+func (m *Machine) Phase() string {
+	return m.phase().String()
 }
 
 // Err returns the recorded stop/exit error, if any.
 func (m *Machine) Err() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.stopErr != nil {
-		return m.stopErr
-	}
-	return m.waitErr
+	return m.lifecycle.err()
 }
 
 // Shutdown stops the vCPUs, releases all resources, and waits until teardown
-// completes or ctx is cancelled. Idempotent. It does not perform a guest-side
+// completes or ctx is cancelled. Idempotent. If the machine is still in
+// setup, the stop request aborts the setup promptly and Shutdown waits for
+// the resulting teardown (finding 30). It does not perform a guest-side
 // graceful shutdown; callers that have a guest agent should ask it to stop
 // the payload first.
+//
+// On ctx cancellation the teardown keeps running in the background; callers
+// that must know whether the machine died use Wait or retry (the driver's
+// Remove escalates on this, finding 29).
 func (m *Machine) Shutdown(ctx context.Context) error {
-	if !m.started.Load() {
+	switch m.phase() {
+	case phaseIdle:
+		return nil
+	case phaseStopped, phaseFailed:
 		return nil
 	}
 	m.requestStop(nil)
-	select {
-	case <-m.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if hp := m.helperPtr.Load(); hp != nil {
+		// Helper mode: also ask the child to stop; the control loop
+		// finishes the lifecycle when the child exits.
+		m.sendHelperStop(hp)
 	}
+	if ctx == nil {
+		return m.lifecycle.wait()
+	}
+	return m.lifecycle.waitContext(ctx)
 }
 
 // Stop calls Shutdown with a bounded internal timeout.
@@ -898,7 +1047,12 @@ func (m *Machine) Stop() error {
 }
 
 // DialVsock opens a host-side stream connection to the guest vsock port.
+// In helper mode the stream goes over the per-VM unix bridge (the child
+// owns the virtio-vsock device); in-process it dials the device directly.
 func (m *Machine) DialVsock(ctx context.Context, port uint32) (net.Conn, error) {
+	if m.helperPtr.Load() != nil {
+		return m.dialHelperVsock(ctx, port)
+	}
 	if !m.Running() {
 		return nil, errors.New("vmm: machine is not running")
 	}

@@ -42,9 +42,11 @@ func TestNetTXDropsOversizedAndRuntFrames(t *testing.T) {
 	}
 	backend.mu.Unlock()
 
-	// Valid minimum 14-byte Ethernet frame is still accepted.
+	// Valid minimum 14-byte Ethernet frame is still accepted. The source
+	// MAC must be the device's configured MAC (finding 18 TX pin).
 	good := make([]byte, netMinFrameLen)
-	for i := range good {
+	copy(good[6:12], []byte{2, 0, 0, 0, 0, 1})
+	for i := range good[:6] {
 		good[i] = byte(i + 1)
 	}
 	send(VirtioNetHdrLen+len(good), good)

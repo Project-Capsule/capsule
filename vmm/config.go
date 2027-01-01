@@ -50,6 +50,15 @@ type Share struct {
 	Path string
 	// Transport selects 9p or virtio-fs. Zero means Share9P.
 	Transport ShareTransport
+	// MaxBytes caps the total file content the guest can materialize in
+	// the share (writes + truncate-extends), ENOSPC beyond. Zero selects
+	// the default of 8 GiB (finding 14: an unbounded share lets a guest
+	// fill the backing filesystem and take down every other workload).
+	MaxBytes uint64
+	// MaxInodes caps the number of entries (files/dirs/symlinks) the
+	// guest can create in the share, ENFILE beyond. Zero selects the
+	// default of 100000.
+	MaxInodes uint64
 }
 
 // Config describes a microVM to be created by New.
@@ -82,8 +91,41 @@ type Config struct {
 	// Shares are exported to the guest via virtio-9p.
 	Shares []Share
 	// Serial receives bytes written to COM1 (the guest's console). Nil
-	// discards serial output.
+	// discards serial output. When the writer is an *os.File the engine
+	// wraps it with the size-capped rolling serial writer (CappedWriter)
+	// plus the bounded async queue (AsyncWriter) so a guest console
+	// flood can never fill the backing tmpfs or block PIO — the same
+	// guarantee in both execution modes.
 	Serial io.Writer
+	// ExecMode selects where the VM runs: ExecModeInproc (default) runs
+	// the device models and vCPU loops inside the embedding process;
+	// ExecModeHelper runs them in a per-VM helper child process (the
+	// jailer replacement: fd handoff, privilege drop, Landlock, seccomp,
+	// cgroups — see vmm/helper). See the ExecMode* constants.
+	ExecMode string
+}
+
+// Execution modes (Config.ExecMode).
+const (
+	// ExecModeInproc is the default and the long-verified path: the VM
+	// runs in the embedding process. It is also the debugging fallback —
+	// set CAPSULE_VMM_EXEC_MODE=inproc to opt out of the helper.
+	ExecModeInproc = "inproc"
+	// ExecModeHelper runs the VM in a per-VM unprivileged helper child.
+	// Required for full isolation of untrusted guests; opt in with
+	// CAPSULE_VMM_EXEC_MODE=helper.
+	ExecModeHelper = "helper"
+)
+
+func normalizeExecMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return ExecModeInproc, nil
+	case ExecModeInproc, ExecModeHelper:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("vmm: unknown exec_mode %q (want %q or %q)", mode, ExecModeInproc, ExecModeHelper)
+	}
 }
 
 // MaxVCPUs is the largest number of vCPUs the ACPI MADT / engine supports.
@@ -102,6 +144,9 @@ const MaxCmdlineLen = 2048
 // failures are reported by Start so validation stays cheap and side-effect
 // free.
 func (c Config) Validate() error {
+	if _, err := normalizeExecMode(c.ExecMode); err != nil {
+		return err
+	}
 	if c.VCPUs < 1 || c.VCPUs > MaxVCPUs {
 		return fmt.Errorf("vmm: vcpus must be between 1 and %d (got %d)", MaxVCPUs, c.VCPUs)
 	}

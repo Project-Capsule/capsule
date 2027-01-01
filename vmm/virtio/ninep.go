@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hugelgupf/p9/p9"
 	p9linux "github.com/hugelgupf/p9/linux"
 )
 
@@ -93,6 +94,8 @@ type NinePDevice struct {
 	stopCh  chan struct{}
 	wg      sync.WaitGroup
 	closeMu sync.Once
+	// quota enforces the share's byte/inode caps (finding 14).
+	quota *shareQuota
 
 	// reqLimit is the per-request byte cap: min(negotiated msize, 4 MiB).
 	// It starts at the hard cap before Tversion and is updated from the
@@ -108,7 +111,9 @@ type NinePDevice struct {
 }
 
 // NewNinePDevice creates a virtio-9p device exporting root under mount tag.
-func NewNinePDevice(mem Memory, tag, root string) *NinePDevice {
+// maxBytes/maxInodes are the share's byte/inode caps (finding 14); zero
+// selects the package defaults (8 GiB / 100k inodes).
+func NewNinePDevice(mem Memory, tag, root string, maxBytes, maxInodes uint64) *NinePDevice {
 	return &NinePDevice{
 		mem:            mem,
 		tag:            tag,
@@ -117,6 +122,7 @@ func NewNinePDevice(mem Memory, tag, root string) *NinePDevice {
 		pending:        make(map[uint16]*Chain),
 		reqLimit:       ninePMaxRequestBytes,
 		maxQueuedBytes: ninePMaxQueuedBytes,
+		quota:          newShareQuota(maxBytes, maxInodes),
 	}
 }
 
@@ -172,6 +178,7 @@ func (d *NinePDevice) Activate() {
 	d.reqW = reqW
 	d.respR = respR
 	onPanic := d.onPanic
+	quota := d.quota
 
 	// p9 server goroutine: reads requests from reqR, writes replies to
 	// respW. Handle closes both pipe ends when the connection goes away;
@@ -182,7 +189,13 @@ func (d *NinePDevice) Activate() {
 	go func() {
 		defer d.wg.Done()
 		defer guardGoroutine("virtio-9p server", onPanic)
-		srv := newNinePServer(d.root)
+		var srv *p9.Server
+		if quota != nil {
+			maxBytes, maxInodes := quota.caps()
+			srv = newNinePServerWithQuota(d.root, maxBytes, maxInodes)
+		} else {
+			srv = newNinePServer(d.root)
+		}
 		err := srv.Handle(reqR, respW)
 		if err != nil {
 			slog.Error("virtio-9p server connection terminated", "error", err)

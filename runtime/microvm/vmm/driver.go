@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/containerd/containerd"
@@ -27,7 +28,6 @@ import (
 	capsulev1 "github.com/geekgonecrazy/capsule/models/capsule/v1"
 	"github.com/geekgonecrazy/capsule/runtime"
 	engine "github.com/geekgonecrazy/capsule/vmm"
-	"github.com/geekgonecrazy/capsule/vmm/uart"
 )
 
 // Default per-VM knobs.
@@ -78,6 +78,15 @@ type vmState struct {
 	ip         string
 	guestConn  *grpc.ClientConn // host→guest gRPC over in-process virtio-vsock
 	serialFile *os.File
+	// reservedMiB is the aggregate admission reservation held since
+	// EnsureRunning (finding 13); released exactly once on Remove or on a
+	// failed start.
+	reservedMiB uint64
+	// stuck records why a prior Remove could not finish: the machine
+	// refused to die within its shutdown budget. While set, destructive
+	// cleanup (state dir, payload dir, snapshot) is skipped and Status
+	// surfaces the condition; a later Remove retries.
+	stuck string
 }
 
 // New returns a fresh Driver with no VMs tracked.
@@ -136,6 +145,37 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		return fmt.Errorf("mkdir %s: %w", vmDir, err)
 	}
 
+	// Per-VM sizing defaults, then host-aware admission control
+	// (finding 13): the workload is rejected — before any payload work —
+	// when it asks for more vCPUs than the host has, more RAM than is
+	// available, or more RAM than the aggregate VM budget (default 75% of
+	// host RAM) allows. The reservation is held for the machine's
+	// lifetime (released on Remove) and on every failure path below.
+	vcpus := int(spec.GetVcpus())
+	if vcpus <= 0 {
+		vcpus = defaultVCPUs
+	}
+	mem := int64(spec.GetMemoryMib())
+	if mem <= 0 {
+		mem = defaultMemMiB
+	}
+	kernelPathAdmit := spec.GetKernelPath()
+	if kernelPathAdmit == "" {
+		// Image mode resolves the shared kernel below; admission only
+		// needs a non-empty path for structural validation.
+		kernelPathAdmit = SharedKernel
+	}
+	reserved, admitErr := engine.Admit(engine.Config{VCPUs: vcpus, MemoryMiB: uint64(mem), KernelPath: kernelPathAdmit})
+	if admitErr != nil {
+		return fmt.Errorf("workload %q rejected by admission control: %w", name, admitErr)
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			engine.ReleaseVMMemory(reserved)
+		}
+	}()
+
 	// Resolve which kernel + rootfs to boot from.
 	//
 	// Image mode (default): boot the shared capsule VM rootfs (contains
@@ -189,6 +229,11 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 	if err := setupTAP(tap); err != nil {
 		return fmt.Errorf("tap setup %s: %w", tap, err)
 	}
+	// Egress L2 filtering on the bridge (finding 18): pin the guest's MAC
+	// and IP, drop STP/LLDP/pause/VLAN/rogue-DHCP. Defense-in-depth: the
+	// applier degrades to a logged warning when no tool is available and
+	// never fails the boot.
+	applyL2Filter(name, tap, macForName(name), guestIP)
 
 	cmdline := defaultKernelCmdline
 	if newRootfs {
@@ -197,15 +242,6 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 	cmdline += " " + kernelIPArg(guestIP)
 	if extra := strings.TrimSpace(spec.GetKernelCmdlineExtra()); extra != "" {
 		cmdline += " " + extra
-	}
-
-	vcpus := int(spec.GetVcpus())
-	if vcpus <= 0 {
-		vcpus = defaultVCPUs
-	}
-	mem := int64(spec.GetMemoryMib())
-	if mem <= 0 {
-		mem = defaultMemMiB
 	}
 
 	// Drives in virtio-mmio attach order. Legacy/BYO mode: vda is the shared
@@ -270,7 +306,9 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		_ = teardownTAP(tap)
 		return fmt.Errorf("chmod serial log %s: %w", serialFile, err)
 	}
-	serialSink := uart.NewCappedWriter(serialW, uart.SerialLogLimit)
+	// The engine now applies the serial cap itself (CappedWriter in
+	// Machine.setup, both exec modes), so the raw file is handed over
+	// unmodified.
 
 	initrdPath := ""
 	if newRootfs {
@@ -292,7 +330,8 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		MAC:           macForName(name),
 		VsockGuestCID: 3, // guest CID; 0/1/2 are reserved.
 		Shares:        shares,
-		Serial:        serialSink,
+		Serial:        serialW,
+		ExecMode:      ExecMode(),
 	}
 
 	machine, err := engine.New(cfg)
@@ -301,7 +340,7 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 		_ = teardownTAP(tap)
 		return fmt.Errorf("new machine %q: %w", name, err)
 	}
-	if err := machine.Start(); err != nil {
+	if err := machine.Start(vmDir); err != nil {
 		_ = serialW.Close()
 		_ = teardownTAP(tap)
 		return fmt.Errorf("start machine %q: %w", name, err)
@@ -375,13 +414,15 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 
 	d.mu.Lock()
 	d.vms[name] = &vmState{
-		machine:    machine,
-		tap:        tap,
-		ip:         guestIP,
-		guestConn:  guestConn,
-		serialFile: serialW,
+		machine:     machine,
+		tap:         tap,
+		ip:          guestIP,
+		guestConn:   guestConn,
+		serialFile:  serialW,
+		reservedMiB: reserved,
 	}
 	d.mu.Unlock()
+	admitted = true
 
 	slog.Info("microvm started",
 		"workload", name,
@@ -400,11 +441,37 @@ func (d *Driver) EnsureRunning(parentCtx context.Context, w *capsulev1.Workload)
 }
 
 // Remove stops and deletes a VM. Idempotent.
+//
+// Orphan prevention (finding 29): the tracking entry is kept until the
+// machine is confirmed dead. If a Shutdown times out the VM may still be
+// running with open fds, so destructive cleanup (state dir, payload dir,
+// snapshot) is skipped and the "stuck" condition is surfaced through
+// Status; a later Remove retries the shutdown. Phase B (per-VM helper
+// process) adds real escalation — SIGKILL of the child — after which
+// orphans are impossible.
 func (d *Driver) Remove(_ context.Context, name string) error {
 	d.mu.Lock()
 	s, ok := d.vms[name]
-	delete(d.vms, name)
-	d.mu.Unlock()
+	if ok && s != nil && s.machine != nil && s.machine.Running() {
+		d.mu.Unlock()
+		if err := d.shutdownUntilDead(s, name); err != nil {
+			d.mu.Lock()
+			s.stuck = err.Error()
+			d.mu.Unlock()
+			slog.Warn("vm shutdown stuck; keeping it tracked and skipping destructive cleanup until it dies",
+				"workload", name, "err", err)
+			return err
+		}
+		d.mu.Lock()
+		s.stuck = ""
+		d.mu.Unlock()
+	} else if ok && s != nil {
+		// Not running (or already torn down): clear any stale stuck mark.
+		s.stuck = ""
+		d.mu.Unlock()
+	} else {
+		d.mu.Unlock()
+	}
 
 	// TAP name is deterministic from the workload name, so we can clean
 	// it up even if we have no in-memory record (e.g. after capsuled restart).
@@ -424,21 +491,30 @@ func (d *Driver) Remove(_ context.Context, name string) error {
 			_ = s.guestConn.Close()
 		}
 		if s.machine != nil {
+			// The machine already went through shutdownUntilDead above if
+			// it was running; this final bounded Shutdown is a no-op when
+			// it is terminal and catches the not-running-but-unfinalized
+			// case.
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if err := s.machine.Shutdown(shutdownCtx); err != nil {
 				slog.Warn("shutdown vmm", "workload", name, "err", err)
-				_ = s.machine.Stop()
 			}
 			cancel()
 		}
 		if s.serialFile != nil {
 			_ = s.serialFile.Close()
 		}
+		// Release the admission reservation now that the machine is
+		// confirmed dead (finding 13).
+		engine.ReleaseVMMemory(s.reservedMiB)
 	}
 
 	if err := teardownTAP(tap); err != nil {
 		slog.Warn("tap teardown", "tap", tap, "err", err)
 	}
+	// Remove the bridge L2 egress filter rules tagged for this VM
+	// (finding 18). Idempotent; safe when nothing was installed.
+	removeL2Filter(name, tap)
 
 	// Tear down the devmapper snapshot so its thin LV is returned to the
 	// pool. Safe to call unconditionally — idempotent when no snapshot.
@@ -451,7 +527,53 @@ func (d *Driver) Remove(_ context.Context, name string) error {
 	// payload.ext4 / flattened payload directory (image-sized) onto the
 	// disk permanently.
 	_ = os.RemoveAll(filepath.Join(payloadStateDir, name))
+
+	// Only now that everything is released can the tracking entry go.
+	d.mu.Lock()
+	delete(d.vms, name)
+	d.mu.Unlock()
 	return nil
+}
+
+// shutdownUntilDead shuts the machine down with bounded retries and only
+// returns success when the engine reports the teardown completed (not
+// running anymore). With the helper process the escalation is REAL:
+// SIGKILL of the child — after which the VM is dead by construction and
+// orphans are impossible (finding 29's completion). In in-process mode
+// the only escalation available is another bounded Stop attempt; a
+// machine wedged outside KVM_RUN still surfaces "stuck" (tracked, no
+// destructive cleanup) until it dies.
+func (d *Driver) shutdownUntilDead(s *vmState, name string) error {
+	const attempts = 3
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := s.machine.Shutdown(ctx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		// Escalate: SIGKILL the helper child when there is one. The child
+		// is designed to die safely (its teardown paths are all
+		// idempotent and the parent reaps via socket EOF).
+		if pid := s.machine.HelperPID(); pid != 0 {
+			slog.Warn("escalating stuck vm shutdown to SIGKILL of helper child", "workload", name, "pid", pid)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			// The control loop finishes the lifecycle on EOF; give it a
+			// moment before the next attempt re-checks Running.
+			time.Sleep(2 * time.Second)
+			if !s.machine.Running() {
+				return nil
+			}
+			continue
+		}
+		_ = s.machine.Stop()
+		if !s.machine.Running() {
+			return nil
+		}
+	}
+	return fmt.Errorf("workload %q: vm still running after %d shutdown attempts: %v (stuck; retried on the next Remove)", name, attempts, lastErr)
 }
 
 // Status returns the observed lifecycle state.
@@ -463,10 +585,19 @@ func (d *Driver) Status(_ context.Context, name string) (runtime.Status, error) 
 		return runtime.Status{Phase: runtime.PhaseUnknown}, nil
 	}
 	if s.machine != nil && s.machine.Running() {
-		return runtime.Status{Phase: runtime.PhaseRunning}, nil
+		msg := ""
+		// Surface a pending stuck removal (finding 29) while the VM
+		// itself is still running: the operator must see why Remove did
+		// not complete.
+		if s.stuck != "" {
+			msg = "removal stuck: " + s.stuck
+		}
+		return runtime.Status{Phase: runtime.PhaseRunning, Message: msg}, nil
 	}
 	msg := "microvm exited"
-	if s.machine != nil && s.machine.Err() != nil {
+	if s.stuck != "" {
+		msg = s.stuck
+	} else if s.machine != nil && s.machine.Err() != nil {
 		msg = s.machine.Err().Error()
 	}
 	return runtime.Status{Phase: runtime.PhaseFailed, Message: msg}, nil

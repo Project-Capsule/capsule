@@ -10,7 +10,7 @@ import (
 func TestNinePTagConfigAndVersionExchange(t *testing.T) {
 	root := t.TempDir()
 	mem := make([]byte, 0x40000)
-	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root)
+	dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root, 0, 0)
 	dev.Activate()
 	defer dev.Close()
 

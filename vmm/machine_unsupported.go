@@ -28,7 +28,7 @@ func New(cfg Config) (*Machine, error) {
 	return &Machine{cfg: cfg}, nil
 }
 
-func (m *Machine) Start() error                   { return ErrUnsupported }
+func (m *Machine) Start(sockDir string) error     { return ErrUnsupported }
 func (m *Machine) Wait() error                    { return ErrUnsupported }
 func (m *Machine) Stop() error                    { return ErrUnsupported }
 func (m *Machine) Shutdown(context.Context) error { return ErrUnsupported }

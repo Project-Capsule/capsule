@@ -56,6 +56,21 @@ const (
 	ninePMaxOpenFiles = 1024
 )
 
+// quotaError maps a share-quota rejection to the right 9p errno: ENOSPC for
+// the byte cap, ENFILE for the inode cap (finding 14).
+func quotaError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errShareNoSpace):
+		return p9linux.ENOSPC
+	case errors.Is(err, errShareNoInodes):
+		return p9linux.ENFILE
+	default:
+		return p9Err(err)
+	}
+}
+
 // p9Limits is shared by every confinedP9File belonging to one 9p connection
 // (one confinedP9Attacher/server). Each live confinedP9File corresponds to a
 // fid or to a temporary walk result that the server will close; each
@@ -123,11 +138,17 @@ func (l *p9Limits) releaseOpen() {
 type confinedP9Attacher struct {
 	dir    string
 	limits *p9Limits
+	// quota enforces the share's byte/inode caps (finding 14); lazily
+	// defaulted in setLimits like the fid caps.
+	quota *shareQuota
 }
 
 func (a *confinedP9Attacher) setLimits() *p9Limits {
 	if a.limits == nil {
 		a.limits = newP9Limits(ninePMaxFids, ninePMaxOpenFiles)
+	}
+	if a.quota == nil {
+		a.quota = newShareQuota(0, 0)
 	}
 	return a.limits
 }
@@ -142,7 +163,7 @@ func (a *confinedP9Attacher) Attach() (p9.File, error) {
 		_ = root.close()
 		return nil, p9linux.ENFILE
 	}
-	return &confinedP9File{root: root, rel: "", ownRoot: true, limits: limits}, nil
+	return &confinedP9File{root: root, rel: "", ownRoot: true, limits: limits, quota: a.quota}, nil
 }
 
 type confinedP9File struct {
@@ -152,6 +173,7 @@ type confinedP9File struct {
 	ownRoot bool
 	opened  *os.File
 	limits  *p9Limits
+	quota   *shareQuota
 	closed  bool
 }
 
@@ -232,7 +254,7 @@ func (l *confinedP9File) Walk(names []string) ([]p9.QID, p9.File, error) {
 		if !l.limits.acquireFid() {
 			return nil, nil, p9linux.ENFILE
 		}
-		return nil, &confinedP9File{root: l.root, rel: l.rel, limits: l.limits}, nil
+		return nil, &confinedP9File{root: l.root, rel: l.rel, limits: l.limits, quota: l.quota}, nil
 	}
 	rel := l.rel
 	var qids []p9.QID
@@ -254,7 +276,7 @@ func (l *confinedP9File) Walk(names []string) ([]p9.QID, p9.File, error) {
 	if !l.limits.acquireFid() {
 		return nil, nil, p9linux.ENFILE
 	}
-	return qids, &confinedP9File{root: l.root, rel: rel, limits: l.limits}, nil
+	return qids, &confinedP9File{root: l.root, rel: rel, limits: l.limits, quota: l.quota}, nil
 }
 
 func (l *confinedP9File) StatFS() (p9.FSStat, error) {
@@ -292,9 +314,25 @@ func (l *confinedP9File) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 		if err != nil {
 			return p9Err(err)
 		}
+		// Share quota (finding 14): charge a truncate-extend against the
+		// byte cap (st.Size was lstat'd above) and refund if the truncate
+		// fails; a shrink refunds the freed bytes.
+		charged := int64(0)
+		if delta := int64(attr.Size) - st.Size; delta > 0 {
+			if qerr := l.quota.chargeFile(delta); qerr != nil {
+				_ = unix.Close(fd)
+				return p9linux.ENOSPC
+			}
+			charged = delta
+		} else if delta < 0 {
+			l.quota.releaseFile(uint64(-delta))
+		}
 		err = unix.Ftruncate(fd, int64(attr.Size))
 		_ = unix.Close(fd)
 		if err != nil {
+			if charged > 0 {
+				l.quota.releaseFile(uint64(charged))
+			}
 			return p9Err(err)
 		}
 	}
@@ -386,9 +424,27 @@ func (l *confinedP9File) WriteAt(p []byte, offset int64) (int, error) {
 	if l.opened == nil {
 		return 0, p9linux.EBADF
 	}
+	// Share quota (finding 14): charge the grow this write would cause
+	// before performing it, refund if it fails. Rewrites within the
+	// current size are free.
+	target := offset + int64(len(p))
+	charged := int64(0)
+	if cur, err := statFromFD(int(l.opened.Fd())); err == nil && target > cur.Size {
+		delta := target - cur.Size
+		if qerr := l.quota.chargeFile(delta); qerr != nil {
+			return 0, p9linux.ENOSPC
+		}
+		charged = delta
+	}
 	n, err := l.opened.WriteAt(p, offset)
 	if err != nil {
+		if charged > 0 {
+			l.quota.releaseFile(uint64(charged))
+		}
 		return n, p9Err(err)
+	}
+	if charged > 0 && int64(n) < charged {
+		l.quota.releaseFile(uint64(charged - int64(n)))
 	}
 	return n, nil
 }
@@ -502,8 +558,16 @@ func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.F
 		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9linux.EMFILE
 	}
+	// Share quota (finding 14): the created entry consumes an inode slot;
+	// ENFILE when the share's inode cap is exhausted.
+	if err := l.quota.chargeInode(); err != nil {
+		l.limits.releaseOpen()
+		l.limits.releaseFid()
+		return nil, p9.QID{}, 0, p9linux.ENFILE
+	}
 	dirFD, err := l.root.openDir(l.rel)
 	if err != nil {
+		l.quota.releaseInode(1)
 		l.limits.releaseOpen()
 		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
@@ -512,6 +576,7 @@ func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.F
 	fd, err := unix.Openat(dirFD, name, flags, uint32(permissions&07777))
 	_ = unix.Close(dirFD)
 	if err != nil {
+		l.quota.releaseInode(1)
 		l.limits.releaseOpen()
 		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
@@ -519,6 +584,7 @@ func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.F
 	f := os.NewFile(uintptr(fd), newRel)
 	if f == nil {
 		_ = unix.Close(fd)
+		l.quota.releaseInode(1)
 		l.limits.releaseOpen()
 		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9linux.EBADF
@@ -526,11 +592,12 @@ func (l *confinedP9File) Create(name string, mode p9.OpenFlags, permissions p9.F
 	st, err := statFromFD(fd)
 	if err != nil {
 		_ = f.Close()
+		l.quota.releaseInode(1)
 		l.limits.releaseOpen()
 		l.limits.releaseFid()
 		return nil, p9.QID{}, 0, p9Err(err)
 	}
-	nf := &confinedP9File{root: l.root, rel: newRel, opened: f, limits: l.limits}
+	nf := &confinedP9File{root: l.root, rel: newRel, opened: f, limits: l.limits, quota: l.quota}
 	return nf, p9QID(st), 0, nil
 }
 
@@ -546,9 +613,14 @@ func (l *confinedP9File) Mkdir(name string, permissions p9.FileMode, uid p9.UID,
 	if err != nil {
 		return p9.QID{}, p9Err(err)
 	}
+	if qerr := l.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(dirFD)
+		return p9.QID{}, p9linux.ENFILE
+	}
 	err = unix.Mkdirat(dirFD, name, uint32(permissions&07777))
 	_ = unix.Close(dirFD)
 	if err != nil {
+		l.quota.releaseInode(1)
 		return p9.QID{}, p9Err(err)
 	}
 	st, err := l.root.lstatRel(newRel)
@@ -570,9 +642,14 @@ func (l *confinedP9File) Symlink(oldName string, newName string, uid p9.UID, gid
 	if err != nil {
 		return p9.QID{}, p9Err(err)
 	}
+	if qerr := l.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(dirFD)
+		return p9.QID{}, p9linux.ENFILE
+	}
 	err = unix.Symlinkat(oldName, dirFD, newName)
 	_ = unix.Close(dirFD)
 	if err != nil {
+		l.quota.releaseInode(1)
 		return p9.QID{}, p9Err(err)
 	}
 	st, err := l.root.lstatRel(newRel)
@@ -602,10 +679,19 @@ func (l *confinedP9File) Link(target p9.File, newName string) error {
 		_ = unix.Close(oldDirFD)
 		return p9Err(err)
 	}
+	if qerr := l.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(oldDirFD)
+		_ = unix.Close(newDirFD)
+		return p9linux.ENFILE
+	}
 	err = unix.Linkat(oldDirFD, oldBase, newDirFD, newName, 0)
 	_ = unix.Close(oldDirFD)
 	_ = unix.Close(newDirFD)
-	return p9Err(err)
+	if err != nil {
+		l.quota.releaseInode(1)
+		return p9Err(err)
+	}
+	return nil
 }
 
 func (l *confinedP9File) Mknod(name string, mode p9.FileMode, major uint32, minor uint32, uid p9.UID, gid p9.GID) (p9.QID, error) {
@@ -650,8 +736,15 @@ func (l *confinedP9File) UnlinkAt(name string, flags uint32) error {
 	if err != nil {
 		return p9Err(err)
 	}
+	// Quota refunds (finding 14): lstat the entry before removing it so
+	// the inode slot and file bytes it occupied are released.
+	st, serr := statAt(dirFD, name)
 	err = unix.Unlinkat(dirFD, name, int(flags))
 	_ = unix.Close(dirFD)
+	if err == nil && serr == nil {
+		l.quota.releaseInode(1)
+		l.quota.releaseFile(uint64(st.Size))
+	}
 	return p9Err(err)
 }
 

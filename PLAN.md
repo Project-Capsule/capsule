@@ -71,12 +71,12 @@ stopgap short of the per-VM helper process in §0 above.
 - [x] **10 (HIGH, wave 1)** — p9 `umask(0)` leak eliminated by replacing `localfs` with the confined backend (never touches process umask); regression test asserts umask preserved across Tattach.
 - [x] **11 (HIGH, wave 2)** — virtio-fs per-device open-handle cap (1024, EMFILE beyond) and Reset closes old server handles (regression test asserts no fd leak across resets).
 - [x] **12 (HIGH, wave 2)** — UART serial sink capped at latest 8 MiB (`uart.CappedWriter`), async bounded drop-on-full queue off `pioMu`, TX IRQ pulsed only on false→true edge, serial log perms 0600.
-- [ ] **13 (HIGH, wave 1 partial / wave 4 remaining)** — guest-RAM `MADV_DONTFORK|MADV_DONTDUMP`, capsuled `PR_SET_DUMPABLE=0` + `oom_score_adj=-500` shipped; admission control/cgroups aggregate caps remain wave 4.
-- [ ] **14 (HIGH, wave 4)** — share disk/inode quotas and honest statfs.
+- [ ] **13 (HIGH, wave 1 partial / wave 4 remaining)** — guest-RAM `MADV_DONTFORK|MADV_DONTDUMP`, capsuled `PR_SET_DUMPABLE=0` + `oom_score_adj=-500` shipped; **wave 4: host-aware admission control shipped** (`vmm/admission.go`): per-VM vCPUs ≤ host logical CPUs and `KVM_CAP_NR_VCPUS`, RAM ≤ host MemAvailable/MemTotal (`/proc/meminfo`), package-wide aggregate tracker caps the sum of live VM reservations at 75% of host RAM (overridable via `vmm.SetAggregateMemoryLimitMiB`), wired into `Driver.EnsureRunning` so rejection surfaces as a workload error; reservation held for the machine's lifetime, released on Remove/failure. **Remaining: cgroup enforcement (memory.max/cpu.max) — lands with the per-VM helper process.**
+- [x] **14 (HIGH, wave 4)** — share disk/inode quotas and honest statfs: `Share.MaxBytes`/`MaxInodes` (defaults 8 GiB / 100k inodes) enforced in both confined backends — charged on write/truncate-extend/create/mkdir/symlink/link, refunded on unlink/rmdir and on failed ops; ENOSPC beyond the byte cap, ENFILE beyond the inode cap. FUSE STATFS now reports the real backing-dir statfs intersected with the caps (capped shares report the cap as total size with accounted free blocks). 9P STATFS stays ENOSYS (the p9 protocol surface for it remains unexposed). Accounting starts at share-attach time; pre-existing content is uncharged (documented). Tests: `quota_test.go`, `ninep_quota_test.go` (ENOSPC/ENFILE/refunds/capped statfs numbers).
 - [x] **15 (MEDIUM, wave 3)** — net TX MTU+header cap/runt drop and vsock TX header-first size cap before `ReadAll` shipped (wave 1); `Memory.Validate(addr, len)` added and consulted before any allocation in the chain read/write helpers, so a huge-Len/invalid-Addr descriptor fails without allocating (`TestValidateBeforeAllocation`).
 - [x] **16 (MEDIUM, wave 2)** — vsock credit forgery closed: guest `buf_alloc` clamped to 1 MiB, `fwd_cnt` ahead of `txSent` is a protocol error (RST + failed conn), `pendingRx` bounds backpressure `Write`; credit math modulo-2³², batched replies append, reserved CIDs rejected.
 - [x] **17 (MEDIUM, wave 3)** — TAP `WriteFrame` bounded wait (2×100 ms) then deliberate drop; POLLERR/POLLHUP honoured instead of spinning; polls run outside the TAP rwlock so `Close` never queues behind a full TAP queue; net TX releases the device mutex across the backend write (`TestNetTXWriteDoesNotBlockDeviceMutex`; TAP itself is linux-only).
-- [ ] **18 (MEDIUM, wave 4)** — bridge L2 filtering/MAC+IP pinning; partial source-MAC enforcement.
+- [x] **18 (MEDIUM, wave 4)** — bridge L2 egress filtering: per-VM rules generated deterministically and installed idempotently with nftables (bridge family, covering both guest→host input and guest→lateral forward) with an ebtables fallback and a logged warning when neither exists (defense-in-depth, never boot-critical). Pins the VM's source MAC and IP (172.20.254.X, IPv4 + ARP sender IP), drops STP/pause/LLDP destinations, VLAN + 802.1ad frames, and rogue DHCP-server replies (UDP sport 67). Plus the in-engine half: virtio-net TX drops frames whose source MAC is not the device's configured MAC (`net.go` extractTxFrameLocked). Rule generation is unit-tested for exact argv everywhere (`l2filter_test.go`); **live application of the rules is live-verify-later** — this dev host cannot run nft/ebtables, and the `arp saddr ip` match inside the bridge family needs confirmation on the target kernel.
 - [x] **19 (MEDIUM, wave 3)** — FUSE node table: FORGET/BATCH_FORGET with lookup refcounts (evict at zero), 65536-node cap returning ENFILE when the guest forgets nothing (unreferenced readdir internings evicted first), unlink/rename-overwrite eagerly invalidate the victim node and subtree so a stale nodeid cannot alias a different file, and READDIR verifies the dirfd's inode before interning stale paths. O_PATH-fd-per-node remains wave-4-adjacent.
 - [x] **20 (MEDIUM, wave 3)** — FUSE permission model: attribute replies report the real host uid/gid/mode, ACCESS requires node existence and defers to the guest kernel, setuid/setgid stripped from create/setattr modes, OPEN/CREATE honour the guest access mode (O_RDONLY is no longer upgraded to a writable fd). Kernel-side enforcement is `default_permissions` — a virtiofs mount option, not an INIT protocol flag — so capsule-guest now mounts with `-o default_permissions`. **Live-boot verification still pending.**
 - [x] **21 (MEDIUM, wave 3)** — FUSE: `fuseServer.mu` no longer held across host filesystem I/O (snapshot under lock, I/O outside, brief re-lock for table updates); READDIR streams from the OPENDIR dirfd with byte-budget pagination and read-ahead buffering (O(page), not O(n²)); per-notify work stays bounded by the wave-1 chain cap.
@@ -93,10 +93,61 @@ stopgap short of the per-VM helper process in §0 above.
 
 - [x] **KVM HLT/INTR exit spin backoff (wave 3, low-sev)** — consecutive idle exits back off (yield after 4096 rounds, 50 µs sleep after 65536), reset on the first real exit (`vmm/backoff.go`, `TestVCPUIdleBackoff`).
 - [ ] **28 (MEDIUM, wave 4)** — crash-loop backoff and async guest-ready off the reconcile loop.
-- [ ] **29 (MEDIUM, wave 4)** — teardown stuck-VM tracking/orphan prevention.
-- [ ] **30 (MEDIUM, wave 4)** — `Machine.Start` lifecycle serialization/retry state machine.
-- [ ] **31 (MEDIUM, wave 4)** — teardown races: nil-safe `pulseIRQ`, quiesce memory writers before munmap.
-- [ ] **32 (MEDIUM, wave 4)** — CPUID allowlist/VMX-SVM masking/topology exposure.
+- [x] **29 (MEDIUM, wave 4)** — teardown orphan prevention: the driver keeps the VM tracked until the engine confirms death (`shutdownUntilDead`: bounded Shutdown, escalating to a second Stop, ×3), surfaces "removal stuck" through `Status.Message`, and skips destructive cleanup (state dir, payload dir, snapshot release) while the VM may still run. **SIGKILL escalation of a stuck VM lands with the per-VM helper process (Phase B).**
+- [x] **30 (MEDIUM, wave 4)** — `Machine.Start` lifecycle state machine (`vmm/lifecycle.go`, unit-tested on any host): full idle→starting→running→stopping→stopped/failed phases under a mutex; concurrent Start rejected with a clear error; Shutdown/Wait during setup honored (stop signal aborts setup at checkpointed steps and teardown runs; Wait blocks until terminal); failed setup is terminal — the Machine cannot be restarted, callers create a new one (`vmm.ErrMachineTerminal`).
+- [x] **31 (MEDIUM, wave 4)** — teardown races: `pulseIRQ` reads the VM fd through an atomic pointer nil'd before close with a stop-signal short-circuit; `kvm.VM` fd access is RWMutex-guarded so `Close` never nils the file under an in-flight ioctl (IRQ callback races); `closeResources` quiesces guest-memory writers in a documented order — vsock device closed FIRST (wakes every blocked host writer; all guest-memory writes through it are serialized on the device mutex), then the net RX goroutine (Close waits for rxDone), then the remaining devices — and only then unmaps guest RAM.
+- [x] **32 (MEDIUM, wave 4)** — CPUID masking: the installed view never advertises VMX (leaf 1 ECX.5), SVM (leaf 0x80000001 ECX.2), the AMD perf-counter-extension bits, or the architectural PMU leaf (0xA) — even when the host kernel has nested virt or PMU enabled. Everything else stays truthful (masking is about not advertising capabilities the engine cannot provide, not host-model hiding). Logic on a portable entry type, unit-tested on any host (`cpuid_mask_test.go`). **Live-verify on a nested-virt-enabled host still pending.**
+
+### 0b. Per-VM helper process (2027-01, wave-B keystone)
+
+The jailer replacement: each VM's device models and vCPU loops run in a
+dedicated unprivileged child process (`vmm/helper` + engine handoff
+plumbing), so a guest-triggered panic, wedge or OOM kills one VM instead of
+capsuled (PID 1). Privileged setup stays in capsuled: open /dev/kvm,
+KVM_CREATE_VM + vCPU fds, guest RAM as a **memfd** (MAP_SHARED, both
+processes map it; kernel/initrd/boot tables loaded by the parent), TAP fd,
+block-device fds, the serial log fd, a per-VM unix listener for the vsock
+bridge, and a control socketpair. The child re-executes capsuled's own
+binary via /proc/self/exe (`os/exec`, fd 3 = control socketpair; the child
+never inherits capsuled's address space) and receives every other
+descriptor over SCM_RIGHTS, verifying each by kind-specific probes.
+
+Child privilege ladder, applied before any guest code runs:
+`PR_SET_NO_NEW_PRIVS` → capability bounding set dropped bit-by-bit +
+`capset` empty → `setgroups([])`/`setgid`/`setuid` to the `capsule-vm`
+user when resolvable (root-with-zero-caps fallback, logged) → **Landlock**
+(only the serial log write + the share dirs rw; non-fatal on kernels
+without it) → **seccomp** (hand-built classic BPF allowlist, ioctl
+fd-restricted to the handed-off fds, default KILL; `CAPSULE_VMM_SECCOMP_DEBUG=1`
+switches the default to `SECCOMP_RET_LOG` for the live tuning capture).
+Per-VM **cgroup v2** (`capsule-vm.<name>`: memory.max = RAM+256 MiB,
+cpu.max = vCPUs×100000/100000, pids.max) is applied by the parent, best-effort.
+Control protocol: length-prefixed JSON frames `ready` → `run` → `stop` /
+`exit` over the socketpair. vsock: the child owns the virtio-vsock device
+and serves `CONNECT <port>` framing on the per-VM unix socket;
+`DialVsock` in helper mode connects there. The serial CappedWriter/
+AsyncWriter wrapping moved from the driver into engine setup so both
+modes get identical console-flood caps. Finding 29's completion: `Remove`
+escalates a stuck shutdown to **SIGKILL of the child pid**, after which
+destructive cleanup proceeds — orphans are impossible in helper mode.
+
+Status: the tree compiles for linux/amd64 + arm64 and host, all engine
+and helper unit tests pass (`-race` included). **Helper mode is
+off-by-default** (`CAPSULE_VMM_EXEC_MODE=helper` opts in; in-process stays
+the verified default) because the handoff path and seccomp allowlist have
+never executed against a real kernel — the local dev host has no KVM.
+Live session must: (1) boot a VM with `CAPSULE_VMM_EXEC_MODE=helper
+CAPSULE_VMM_SECCOMP_DEBUG=1`, capture the syscall set (`ausearch -sc
+seccomp` / dmesg), tighten `childSyscallAllowlist`; (2) verify SCM_RIGHTS
+of KVM fds works on the target kernel; (3) verify cgroup writes under the
+real /sys/fs/cgroup; (4) confirm the `arp saddr ip` match inside the
+nftables bridge family; (5) re-check serial/share ownership after the
+privilege drop; (6) then flip the default in `ExecMode()`.
+
+- [x] Engine `Config.ExecMode` (`inproc` | `helper`), parent setup/handoff/control (`vmm/helper_parent_linux_amd64.go`), child run loop (`vmm/helper_child_linux_amd64.go`), `capsuled` re-exec entry (`cmd/capsuled/main.go`).
+- [x] `vmm/helper`: protocol framing (tested), seccomp BPF builder + simulator tests, Landlock ruleset, SCM_RIGHTS send/receive/verify, privilege drop, cgroup writers (tested against a fake cgroupfs).
+- [x] Per-VM cgroup wiring in the spawn path; SIGKILL escalation in `Driver.Remove`.
+- [x] Serial cap moved to engine setup (both modes).
 
 ### 1. Resource limits on MicroVMs
 

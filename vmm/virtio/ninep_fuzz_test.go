@@ -133,7 +133,7 @@ func FuzzNinepRequests(f *testing.F) {
 
 		root := t.TempDir()
 		mem := make([]byte, 0x40000)
-		dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root)
+		dev := NewNinePDevice(SliceMemory(mem), "capsule-payload", root, 0, 0)
 		defer dev.Close()
 		dev.Activate()
 		q := dev.Queues()[0]

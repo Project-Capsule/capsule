@@ -264,12 +264,12 @@ func TestDeviceConcurrentMMIOAndNotify(t *testing.T) {
 			return dev, tr, func() { _ = dev.Close() }
 		},
 		"ninep": func(t *testing.T) (Device, *Transport, func()) {
-			dev := NewNinePDevice(SliceMemory(newMem()), "capsule-payload", t.TempDir())
+			dev := NewNinePDevice(SliceMemory(newMem()), "capsule-payload", t.TempDir(), 0, 0)
 			tr := NewTransport(dev, func() {})
 			return dev, tr, func() { _ = dev.Close() }
 		},
 		"virtiofs": func(t *testing.T) (Device, *Transport, func()) {
-			dev := NewVirtioFSDevice(SliceMemory(newMem()), "capsule-rootfs", t.TempDir())
+			dev := NewVirtioFSDevice(SliceMemory(newMem()), "capsule-rootfs", t.TempDir(), 0, 0)
 			tr := NewTransport(dev, func() {})
 			return dev, tr, func() { _ = dev.Close() }
 		},

@@ -378,7 +378,7 @@ func TestVirtioFSResetClosesOpenHandles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dev := NewVirtioFSDevice(SliceMemory(make([]byte, 0x1000)), "tag", root)
+	dev := NewVirtioFSDevice(SliceMemory(make([]byte, 0x1000)), "tag", root, 0, 0)
 	defer dev.Close()
 	dev.Reset() // ensure a clean baseline server
 	dirBefore, ok := countOpenFDs()

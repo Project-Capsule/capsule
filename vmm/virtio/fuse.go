@@ -159,6 +159,9 @@ type fuseServer struct {
 	mu      sync.Mutex
 	root    string
 	rootDir *confinedRoot
+	// quota enforces the share's byte/inode caps (finding 14): charged on
+	// write/truncate-extend/create, refunded on failure and on unlink.
+	quota *shareQuota
 	initErr error
 	nodes   map[uint64]*fuseNode
 	paths   map[string]uint64
@@ -206,8 +209,16 @@ type fuseOpen struct {
 }
 
 func newFuseServer(root string) *fuseServer {
+	return newFuseServerQuota(root, 0, 0)
+}
+
+// newFuseServerQuota is newFuseServer with explicit share caps; zero values
+// select the package defaults (8 GiB / 100k inodes). Tests pass small caps
+// to exercise ENOSPC/ENFILE.
+func newFuseServerQuota(root string, maxBytes, maxInodes uint64) *fuseServer {
 	s := &fuseServer{
 		root:     root,
+		quota:    newShareQuota(maxBytes, maxInodes),
 		nodes:    map[uint64]*fuseNode{},
 		paths:    map[string]uint64{},
 		nextID:   2,
@@ -701,7 +712,24 @@ func (s *fuseServer) doSetattr(nodeid uint64, in []byte) ([]byte, int32, bool) {
 		if size < 0 {
 			return nil, fuseErrInval, false
 		}
+		// Share quota (finding 14): a truncate-extend charges the grow
+		// against the byte cap before it happens and refunds if the
+		// truncate fails; a truncate-shrink refunds the freed bytes.
+		charged := int64(0)
+		if cur, serr := statFromFD(fd); serr == nil {
+			if delta := size - cur.Size; delta > 0 {
+				if qerr := s.quota.chargeFile(delta); qerr != nil {
+					return nil, fuseErrNoSpc, false
+				}
+				charged = delta
+			} else if delta < 0 {
+				s.quota.releaseFile(uint64(-delta))
+			}
+		}
 		if err := unix.Ftruncate(fd, size); err != nil {
+			if charged > 0 {
+				s.quota.releaseFile(uint64(charged))
+			}
 			return nil, errnoFor(err), false
 		}
 	}
@@ -792,9 +820,16 @@ func (s *fuseServer) doSymlink(parentID uint64, in []byte) ([]byte, int32, bool)
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
+	// Charge the inode slot before the create so a full table fails
+	// cleanly (ENFILE) rather than creating outside the quota and hoping
+	// to claw it back (finding 14).
+	if qerr := s.quota.chargeInode(); qerr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	err = unix.Symlinkat(target, parentFD, base)
 	_ = unix.Close(parentFD)
 	if err != nil {
+		s.quota.releaseInode(1)
 		return nil, errnoFor(err), false
 	}
 	st, err := s.rootDir.lstatRel(rel)
@@ -831,12 +866,16 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 		return nil, errnoFor(err), false
 	}
 	perm := mode & 07777 &^ (fuseSetuidBit | fuseSetgidBit)
+	if qerr := s.quota.chargeInode(); qerr != nil {
+		return nil, fuseErrNoFile, false
+	}
 	switch mode & 0170000 {
 	case 0100000, 0:
 		fd, oerr := unix.Openat(parentFD, base,
 			unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
 		_ = unix.Close(parentFD)
 		if oerr != nil {
+			s.quota.releaseInode(1)
 			return nil, errnoFor(oerr), false
 		}
 		_ = unix.Close(fd)
@@ -844,9 +883,11 @@ func (s *fuseServer) doMknod(parentID uint64, in []byte) ([]byte, int32, bool) {
 		oerr := mkfifoAt(parentFD, base, perm)
 		_ = unix.Close(parentFD)
 		if oerr != nil {
+			s.quota.releaseInode(1)
 			return nil, errnoFor(oerr), false
 		}
 	default:
+		s.quota.releaseInode(1)
 		_ = unix.Close(parentFD)
 		return nil, fuseErrNotSup, false
 	}
@@ -883,9 +924,14 @@ func (s *fuseServer) doMkdir(parentID uint64, in []byte) ([]byte, int32, bool) {
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
+	if qerr := s.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(parentFD)
+		return nil, fuseErrNoFile, false
+	}
 	err = unix.Mkdirat(parentFD, base, mode)
 	_ = unix.Close(parentFD)
 	if err != nil {
+		s.quota.releaseInode(1)
 		return nil, errnoFor(err), false
 	}
 	st, err := s.rootDir.lstatRel(rel)
@@ -939,6 +985,12 @@ func (s *fuseServer) doRemove(parentID uint64, in []byte, wantDir bool) ([]byte,
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
+	// Quota refunds (finding 14): the removed entry releases its inode
+	// slot and its file content bytes. st was lstat'd above, before the
+	// unlink, so the size is the file's last observed size (best-effort:
+	// over-counting only makes the quota stricter).
+	s.quota.releaseInode(1)
+	s.quota.releaseFile(uint64(st.Size))
 	// The path no longer resolves to the file the guest looked up:
 	// invalidate the node (and the subtree for a removed directory) so a
 	// stale nodeid cannot alias whatever is created at that path next
@@ -1062,10 +1114,16 @@ func (s *fuseServer) doLink(parentID uint64, in []byte) ([]byte, int32, bool) {
 		_ = unix.Close(oldParentFD)
 		return nil, errnoFor(err), false
 	}
+	if qerr := s.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(oldParentFD)
+		_ = unix.Close(newParentFD)
+		return nil, fuseErrNoFile, false
+	}
 	err = unix.Linkat(oldParentFD, oldBase, newParentFD, newBase, 0)
 	_ = unix.Close(oldParentFD)
 	_ = unix.Close(newParentFD)
 	if err != nil {
+		s.quota.releaseInode(1)
 		return nil, errnoFor(err), false
 	}
 	st, err := s.rootDir.lstatRel(rel)
@@ -1218,10 +1276,15 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 	if err != nil {
 		return nil, errnoFor(err), false
 	}
+	if qerr := s.quota.chargeInode(); qerr != nil {
+		_ = unix.Close(parentFD)
+		return nil, fuseErrNoFile, false
+	}
 	fd, err := unix.Openat(parentFD, base,
 		unix.O_CREAT|unix.O_EXCL|access|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
 	_ = unix.Close(parentFD)
 	if err != nil {
+		s.quota.releaseInode(1)
 		return nil, errnoFor(err), false
 	}
 	f := os.NewFile(uintptr(fd), rel)
@@ -1238,12 +1301,14 @@ func (s *fuseServer) doCreate(parentID uint64, in []byte) ([]byte, int32, bool) 
 	if s.openCapReachedLocked() {
 		s.mu.Unlock()
 		_ = f.Close()
+		s.quota.releaseInode(1)
 		return nil, fuseErrMFile, false
 	}
 	id, ierr := s.internLocked(rel, true)
 	if ierr != nil {
 		s.mu.Unlock()
 		_ = f.Close()
+		s.quota.releaseInode(1)
 		return nil, fuseErrNoFile, false
 	}
 	fh := s.allocOpenLocked(rel, f, false, st)
@@ -1310,9 +1375,27 @@ func (s *fuseServer) doWrite(in []byte) ([]byte, int32, bool) {
 		return nil, fuseErrBadF, false
 	}
 	data := in[40 : 40+size]
+	// Share quota (finding 14): charge the grow the write would cause
+	// before performing it, refund if it fails. Rewrites within the
+	// current file size are free.
+	target := offset + int64(size)
+	charged := int64(0)
+	if cur, serr := statFromFD(int(op.file.Fd())); serr == nil && target > cur.Size {
+		delta := target - cur.Size
+		if qerr := s.quota.chargeFile(delta); qerr != nil {
+			return nil, fuseErrNoSpc, false
+		}
+		charged = delta
+	}
 	n, err := op.file.WriteAt(data, offset)
 	if err != nil {
+		if charged > 0 {
+			s.quota.releaseFile(uint64(charged))
+		}
 		return nil, errnoFor(err), false
+	}
+	if charged > 0 && int64(n) < charged {
+		s.quota.releaseFile(uint64(charged - int64(n)))
 	}
 	out := make([]byte, 8)
 	putU32(out[0:4], uint32(n))
@@ -1571,16 +1654,56 @@ func (s *fuseServer) doFsync(in []byte) ([]byte, int32, bool) {
 	return s.doFlush(in)
 }
 
+// doStatfs reports the REAL backing-directory statfs intersected with the
+// applied share caps (finding 14). Before this the server reported
+// fabricated constants, so an honest guest had no way to know the share was
+// filling up. When a byte cap is configured the block totals are the cap,
+// not the physical device — the guest sees a filesystem that ends exactly
+// where the share's quota does, and free blocks are the cap minus the
+// accounted usage. Without a cap the real numbers pass through (they
+// already reflect the share's files since they come from the backing
+// filesystem itself).
 func (s *fuseServer) doStatfs() []byte {
 	out := make([]byte, 80)
-	putU64(out[0:8], 1<<20)  // blocks
-	putU64(out[8:16], 1<<19) // bfree
-	putU64(out[16:24], 1<<19)
-	putU64(out[24:32], 1<<18) // files
-	putU64(out[32:40], 1<<17)
-	putU32(out[40:44], 4096) // bsize
-	putU32(out[44:48], 255)  // namelen
-	putU32(out[48:52], 4096) // frsize
+	bsize := uint64(4096)
+	var totalBlocks, freeBlocks, totalFiles, freeFiles uint64
+	if si, err := s.rootDir.statfs(); err == nil {
+		if si.BSize >= 512 {
+			bsize = uint64(si.BSize)
+		}
+		totalBlocks, freeBlocks = si.Blocks, si.BAvail
+		totalFiles, freeFiles = si.Files, si.FFree
+	}
+	usedBytes, usedInodes := s.quota.used()
+	maxBytes, maxInodes := s.quota.caps()
+	if maxBytes > 0 {
+		capBlocks := maxBytes / bsize
+		if totalBlocks == 0 || totalBlocks > capBlocks {
+			totalBlocks = capBlocks
+		}
+		usedBlocks := (usedBytes + bsize - 1) / bsize
+		if usedBlocks > totalBlocks {
+			usedBlocks = totalBlocks
+		}
+		freeBlocks = totalBlocks - usedBlocks
+	}
+	if maxInodes > 0 {
+		if totalFiles == 0 || totalFiles > maxInodes {
+			totalFiles = maxInodes
+		}
+		if usedInodes > totalFiles {
+			usedInodes = totalFiles
+		}
+		freeFiles = totalFiles - usedInodes
+	}
+	putU64(out[0:8], totalBlocks)
+	putU64(out[8:16], freeBlocks)
+	putU64(out[16:24], freeBlocks) // bavail
+	putU64(out[24:32], totalFiles)
+	putU64(out[32:40], freeFiles)
+	putU32(out[40:44], uint32(bsize))
+	putU32(out[44:48], 255) // namelen
+	putU32(out[48:52], uint32(bsize))
 	return out
 }
 

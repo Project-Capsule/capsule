@@ -226,7 +226,7 @@ func TestFuseServerFileOps(t *testing.T) {
 
 func TestVirtioFSConfigAndID(t *testing.T) {
 	mem := make([]byte, 0x1000)
-	dev := NewVirtioFSDevice(SliceMemory(mem), "capsule-rootfs", t.TempDir())
+	dev := NewVirtioFSDevice(SliceMemory(mem), "capsule-rootfs", t.TempDir(), 0, 0)
 	if dev.DeviceID() != DeviceIDFS {
 		t.Fatalf("DeviceID = %d, want %d", dev.DeviceID(), DeviceIDFS)
 	}
@@ -252,7 +252,7 @@ func TestVirtioFSVirtqueueRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	mem := make([]byte, 0x40000)
-	dev := NewVirtioFSDevice(SliceMemory(mem), "capsule-rootfs", root)
+	dev := NewVirtioFSDevice(SliceMemory(mem), "capsule-rootfs", root, 0, 0)
 	dev.Activate()
 	defer dev.Close()
 

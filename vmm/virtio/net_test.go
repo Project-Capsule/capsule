@@ -87,8 +87,10 @@ func TestNetDeviceTXAndRX(t *testing.T) {
 	tx.InitIndices()
 
 	// TX: guest sends frame with 12-byte vnet header; backend receives payload.
+	// The source MAC must be the device's configured MAC (finding 18: the
+	// TX path drops spoofed source MACs).
 	txBuf := 0x10000
-	frame := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00}
+	frame := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x08, 0x00}
 	vnet := append(make([]byte, VirtioNetHdrLen), frame...)
 	copy(mem[txBuf:], vnet)
 	binaryPutU64(mem, 0x4000, uint64(txBuf))

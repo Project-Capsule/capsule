@@ -35,6 +35,7 @@ import (
 	"github.com/geekgonecrazy/capsule/store/memory"
 	"github.com/geekgonecrazy/capsule/store/sqlite"
 	"github.com/geekgonecrazy/capsule/supervise"
+	vmmhelper "github.com/geekgonecrazy/capsule/vmm/helper"
 )
 
 // resetAuthSentinel is the file an operator with local console access
@@ -64,6 +65,20 @@ func main() {
 	addr := flag.String("addr", ":50000", "gRPC listen address")
 	enableReflection := flag.Bool("enable-reflection", false, "expose grpc reflection (dev only — leaks wire schema)")
 	flag.Parse()
+
+	// Per-VM helper child (vmm/helper): capsuled re-executes its own
+	// binary with CAPSULE_VMM_HELPER=1 for each VM; RunHelper detects the
+	// marker, bootstraps the jail (fd handoff → privilege drop → Landlock
+	// → seccomp) and never returns while the VM runs. This MUST be the
+	// first thing main does so the child never runs any capsuled
+	// initialization as a privileged process.
+	if os.Getenv(vmmhelper.EnvMarker) == "1" {
+		if err := vmmhelper.RunHelper(); err != nil {
+			slog.Error("capsule-vmm helper bootstrap failed", "err", err)
+			os.Exit(2)
+		}
+		return
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
